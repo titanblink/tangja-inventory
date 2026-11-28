@@ -5,6 +5,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { createInitialSeedState } from './src/data/seedData.ts';
+import { parseInvoiceAiResponse, sanitizeIsoDate } from './src/utils/invoiceParser.ts';
 import type { AppState, ScannedInvoiceResult } from './src/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -100,17 +101,40 @@ async function startServer() {
         defaultDate?: string;
       };
 
-      if (!imageBase64) {
-        res.status(400).json({ error: '분석할 명세서 이미지 데이터가 없습니다.' });
+      if (!imageBase64 || typeof imageBase64 !== 'string' || !imageBase64.trim()) {
+        res.status(400).json({
+          error: '요청 검증 단계 오류: 분석할 명세서 이미지 데이터가 비어 있습니다.',
+        });
         return;
       }
 
       const apiKey = process.env.GEMINI_API_KEY;
       if (!apiKey) {
         res.status(500).json({
-          error: 'GEMINI_API_KEY가 설정되어 있지 않습니다. Settings > Secrets에서 API 키를 확인해주세요.',
+          error:
+            '환경 설정 단계 오류: GEMINI_API_KEY가 설정되어 있지 않습니다. Settings > Secrets에서 API 키를 확인해주세요.',
         });
         return;
+      }
+
+      const trimmedImage = imageBase64.trim();
+      const commaIdx = trimmedImage.indexOf(',');
+      const cleanBase64 = commaIdx !== -1 ? trimmedImage.slice(commaIdx + 1).trim() : trimmedImage;
+
+      if (!cleanBase64) {
+        res.status(400).json({
+          error: '이미지 데이터 추출 단계 오류: 유효한 Base64 이미지 본문이 없습니다.',
+        });
+        return;
+      }
+
+      let resolvedMime = typeof mimeType === 'string' && mimeType.trim() ? mimeType.trim() : 'image/jpeg';
+      if (trimmedImage.startsWith('data:')) {
+        const semiIdx = trimmedImage.indexOf(';');
+        if (semiIdx > 5 && (commaIdx === -1 || semiIdx < commaIdx)) {
+          const extractedMime = trimmedImage.slice(5, semiIdx).trim();
+          if (extractedMime) resolvedMime = extractedMime;
+        }
       }
 
       const ai = new GoogleGenAI({
@@ -122,102 +146,103 @@ async function startServer() {
         },
       });
 
-      const cleanBase64 = imageBase64.includes(',')
-        ? imageBase64.split(',')[1]
-        : imageBase64;
-
       const imagePart = {
         inlineData: {
-          mimeType: mimeType || 'image/jpeg',
+          mimeType: resolvedMime,
           data: cleanBase64,
         },
       };
 
-      const promptText = `다음은 인형뽑기 오락실에 납품된 거래명세서 또는 사입 영수증 이미지입니다.
-이미지에서 거래처명(supplier), 거래일자(date, YYYY-MM-DD 형식, 불분명하면 "${defaultDate || ''}"), 그리고 각 품목의 제품명(productName), 수량(quantity), 단가(unitPrice), 총금액(totalAmount)을 정확히 추출하세요.
-규칙:
-1. 수량, 단가, 총금액은 쉼표 없는 순수 정수 숫자로 반환하세요.
-2. 명세서에 단가나 총금액 중 하나만 있으면 quantity * unitPrice = totalAmount가 맞도록 보정하세요.
-3. 부가세(VAT)나 합계 행, 배송비 행이 품목으로 잘못 섞이지 않도록 실제 사입 제품 품목만 추출하세요.
-4. 한국어 제품명을 명확하게 정리하세요.`;
+      const promptText = `이미지는 거래명세서 또는 영수증이야. 회사마다 열 순서와 표기 방식이 다를 수 있어.
+각 상품 행을 읽어서 아래 4개 필드만 가진 JSON 배열로 추출해.
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: { parts: [imagePart, { text: promptText }] },
-        config: {
-          systemInstruction:
-            '당신은 한국 소매/오락실 도매 거래명세서 OCR 회계 전문가입니다. 이미지에서 제품명, 수량, 단가, 금액을 오차 없이 구조화된 JSON으로 추출합니다.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              supplier: {
-                type: Type.STRING,
-                description: '거래처(공급자) 상호명. 인식 불가 시 빈 문자열',
-              },
-              date: {
-                type: Type.STRING,
-                description: '거래 일자 (YYYY-MM-DD 형식)',
-              },
-              items: {
+필드 정의:
+- productName: 제품명 (문자열. 괄호 안 규격/입수 정보 포함 가능, 합계/부가세/결제 관련 행은 제외)
+- quantity: 수량 (숫자. 쉼표/단위 제거, 없으면 0 또는 null)
+- unitPrice: 단가 (숫자. 쉼표/단위 제거, 없으면 null)
+- totalPrice: 총금액 (숫자. 쉼표/단위 제거, 없으면 null)
+
+규칙:
+- 열의 왼쪽/오른쪽 위치가 달라도 문맥과 숫자로 제품명, 수량, 단가, 총금액을 구분해.
+- '합계', '실물합계', '공급가액', '부가세', '받을금액', '카드', '현금', '거스름돈', '소계' 행은 절대 포함하지 마.
+- 설명 문장이나 마크다운 코드블록(\`\`\`json 등) 없이 순수 JSON 배열만 출력해.`;
+
+      const maxAttempts = 3;
+      let responseText = '';
+      let lastModelErr: unknown = null;
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          const response = await ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: { parts: [imagePart, { text: promptText }] },
+            config: {
+              systemInstruction:
+                '당신은 한국 도매 거래명세서·영수증 OCR 추출기입니다. 설명 문장이나 마크다운 코드블록 없이 순수 JSON 배열만 반환합니다.',
+              responseMimeType: 'application/json',
+              responseSchema: {
                 type: Type.ARRAY,
-                description: '추출된 사입 제품 목록',
                 items: {
                   type: Type.OBJECT,
                   properties: {
                     productName: {
                       type: Type.STRING,
-                      description: '제품명',
+                      description: '제품명 (합계/부가세/결제 관련 행 제외)',
                     },
                     quantity: {
-                      type: Type.INTEGER,
-                      description: '수량 (개)',
+                      type: Type.NUMBER,
+                      nullable: true,
+                      description: '수량 (숫자, 없으면 0 또는 null)',
                     },
                     unitPrice: {
-                      type: Type.INTEGER,
-                      description: '개당 단가 (원)',
+                      type: Type.NUMBER,
+                      nullable: true,
+                      description: '단가 (숫자, 없으면 null)',
                     },
-                    totalAmount: {
-                      type: Type.INTEGER,
-                      description: '합계 금액 (원)',
+                    totalPrice: {
+                      type: Type.NUMBER,
+                      nullable: true,
+                      description: '총금액 (숫자, 없으면 null)',
                     },
                   },
-                  required: ['productName', 'quantity', 'unitPrice', 'totalAmount'],
                 },
               },
             },
-            required: ['supplier', 'date', 'items'],
-          },
-        },
-      });
+          });
 
-      const rawJson = (response.text ?? '{}').trim();
-      const parsed = JSON.parse(rawJson) as Partial<ScannedInvoiceResult>;
+          responseText = response.text ?? '';
+          lastModelErr = null;
+          break;
+        } catch (err) {
+          lastModelErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          const isTransient =
+            msg.includes('503') ||
+            msg.includes('429') ||
+            msg.includes('UNAVAILABLE') ||
+            msg.includes('RESOURCE_EXHAUSTED');
+          if (!isTransient || attempt === maxAttempts) {
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, attempt * 1200));
+        }
+      }
 
-      const sanitizedItems = Array.isArray(parsed.items)
-        ? parsed.items
-            .filter((item) => item && typeof item.productName === 'string' && item.productName.trim())
-            .map((item) => {
-              const qty = Math.max(1, Math.round(Number(item.quantity) || 1));
-              const unit = Math.max(0, Math.round(Number(item.unitPrice) || 0));
-              const total = Math.max(0, Math.round(Number(item.totalAmount) || qty * unit));
-              const finalUnit = unit > 0 ? unit : qty > 0 ? Math.round(total / qty) : 0;
-              return {
-                productName: item.productName.trim(),
-                quantity: qty,
-                unitPrice: finalUnit,
-                totalAmount: total > 0 ? total : qty * finalUnit,
-              };
-            })
-        : [];
+      if (lastModelErr) {
+        const rawErrMsg =
+          lastModelErr instanceof Error ? lastModelErr.message : String(lastModelErr);
+        console.error('Gemini model error:', rawErrMsg);
+        res.status(502).json({
+          error: `AI 모델 호출 단계 오류: ${rawErrMsg}`,
+        });
+        return;
+      }
 
+      const items = parseInvoiceAiResponse(responseText);
       const result: ScannedInvoiceResult = {
-        supplier: typeof parsed.supplier === 'string' ? parsed.supplier.trim() : '',
-        date:
-          typeof parsed.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.date.trim())
-            ? parsed.date.trim()
-            : defaultDate || '',
-        items: sanitizedItems,
+        supplier: '',
+        date: sanitizeIsoDate(defaultDate, ''),
+        items,
       };
 
       res.json(result);
@@ -225,8 +250,8 @@ async function startServer() {
       console.error('Invoice scan error:', err);
       const message =
         err instanceof Error
-          ? `명세서 분석 실패: ${err.message}`
-          : '명세서 이미지를 분석하는 중 오류가 발생했습니다.';
+          ? err.message
+          : '명세서 이미지를 분석하는 중 알 수 없는 오류가 발생했습니다.';
       res.status(500).json({ error: message });
     }
   });

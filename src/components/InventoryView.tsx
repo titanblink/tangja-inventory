@@ -16,8 +16,8 @@ import type {
   InventoryProductEdit,
   PurchaseRecord,
   ScannedInvoiceItem,
+  ScannedInvoiceResult,
 } from '../types';
-import { scanInvoiceWithFirebaseAI } from '../firebase';
 import {
   computeInventorySummaries,
   formatKRW,
@@ -25,6 +25,7 @@ import {
   getKnownProductNames,
   getTodayStr,
 } from '../utils/calculations';
+import { normalizeNumericField, sanitizeIsoDate } from '../utils/invoiceParser';
 import { ImeTextInput } from './ImeTextInput';
 
 interface InventoryViewProps {
@@ -92,6 +93,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [scannedSearch, setScannedSearch] = useState<string>('');
   const [scannedQtyDrafts, setScannedQtyDrafts] = useState<Record<number, string>>({});
   const [scannedPriceDrafts, setScannedPriceDrafts] = useState<Record<number, string>>({});
+  const [scannedTotalDrafts, setScannedTotalDrafts] = useState<Record<number, string>>({});
 
   // Live Camera Modal state
   const [cameraOpen, setCameraOpen] = useState<boolean>(false);
@@ -142,12 +144,45 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setScanError('');
     setHasScanned(false);
     setScannedItems([]);
-    setImageMime(file.type || 'image/jpeg');
+    const fallbackMime = file.type && file.type.startsWith('image/') ? file.type : 'image/jpeg';
+    setImageMime(fallbackMime);
+
     const reader = new FileReader();
+    reader.onerror = () => {
+      setScanError('이미지 파일 읽기 단계 오류: 선택한 파일을 읽지 못했습니다.');
+    };
     reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setPreviewUrl(reader.result);
-      }
+      if (typeof reader.result !== 'string') return;
+      const rawDataUrl = reader.result;
+
+      // Downscale oversized camera photos via canvas for fast, reliable upload
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxDim = 1800;
+          const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+          if (scale < 1 || rawDataUrl.length > 2_500_000) {
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.max(1, Math.round((img.width || 1280) * scale));
+            canvas.height = Math.max(1, Math.round((img.height || 720) * scale));
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+              ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+              const compressed = canvas.toDataURL('image/jpeg', 0.88);
+              setPreviewUrl(compressed);
+              setImageMime('image/jpeg');
+              return;
+            }
+          }
+        } catch {
+          // Fall back to raw data URL below
+        }
+        setPreviewUrl(rawDataUrl);
+      };
+      img.onerror = () => {
+        setPreviewUrl(rawDataUrl);
+      };
+      img.src = rawDataUrl;
     };
     reader.readAsDataURL(file);
   };
@@ -222,53 +257,106 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setScanError('');
     setScannedQtyDrafts({});
     setScannedPriceDrafts({});
+    setScannedTotalDrafts({});
     setScannedSearch('');
 
-    const fallbackDate = focusedDate || getTodayStr();
+    const fallbackDate = sanitizeIsoDate(focusedDate, getTodayStr());
+
     try {
-      // Primary: Firebase AI Logic (Gemini Developer API backend)
-      const data = await scanInvoiceWithFirebaseAI(previewUrl, imageMime, fallbackDate);
-      setScannedSupplier(data.supplier || '');
-      setScannedDate(data.date || fallbackDate);
-      setScannedItems(Array.isArray(data.items) ? data.items : []);
-      setHasScanned(true);
-    } catch {
-      // Fallback: Server-side Gemini endpoint if Firebase AI Logic API is not yet enabled on the project
+      let res: Response;
       try {
-        const res = await fetch('/api/scan-invoice', {
+        res = await fetch('/api/scan-invoice', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             imageBase64: previewUrl,
-            mimeType: imageMime,
+            mimeType: imageMime || 'image/jpeg',
             defaultDate: fallbackDate,
           }),
         });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data?.error || '명세서 분석 요청이 실패했습니다.');
-        }
-        setScannedSupplier(data.supplier || '');
-        setScannedDate(data.date || fallbackDate);
-        setScannedItems(Array.isArray(data.items) ? data.items : []);
-        setHasScanned(true);
-      } catch (err) {
-        setScanError(
-          err instanceof Error ? err.message : '명세서 분석 중 오류가 발생했습니다.'
+      } catch (networkErr) {
+        const msg = networkErr instanceof Error ? networkErr.message : '네트워크 연결 실패';
+        throw new Error(`서버 요청 단계 오류: 명세서 분석 API에 연결하지 못했습니다. (${msg})`);
+      }
+
+      const rawResponseText = await res.text();
+      let data: Partial<ScannedInvoiceResult> & { error?: string };
+      try {
+        data = JSON.parse(rawResponseText) as Partial<ScannedInvoiceResult> & { error?: string };
+      } catch {
+        throw new Error(
+          `서버 응답 파싱 단계 오류 (HTTP ${res.status}): 서버가 유효한 JSON을 반환하지 않았습니다.`
         );
       }
+
+      if (!res.ok) {
+        throw new Error(data?.error || `명세서 분석 요청 실패 (HTTP ${res.status})`);
+      }
+
+      const safeItems: ScannedInvoiceItem[] = Array.isArray(data.items)
+        ? data.items
+            .filter((row) => row && typeof row.productName === 'string' && row.productName.trim())
+            .map((row) => {
+              const qtyVal = normalizeNumericField(row.quantity);
+              const quantity = qtyVal !== null ? Math.max(0, Math.round(qtyVal)) : 0;
+              const unitVal = normalizeNumericField(row.unitPrice);
+              let unitPrice = unitVal !== null ? Math.max(0, Math.round(unitVal)) : null;
+              const totalVal = normalizeNumericField(
+                row.totalPrice ?? (row as unknown as { totalAmount?: unknown }).totalAmount
+              );
+              let totalPrice = totalVal !== null ? Math.max(0, Math.round(totalVal)) : null;
+
+              if (unitPrice === null && totalPrice !== null && quantity > 0) {
+                unitPrice = Math.round(totalPrice / quantity);
+              } else if (totalPrice === null && unitPrice !== null && quantity > 0) {
+                totalPrice = Math.round(quantity * unitPrice);
+              }
+
+              return {
+                productName: row.productName.trim(),
+                quantity,
+                unitPrice,
+                totalPrice,
+              };
+            })
+        : [];
+
+      setScannedSupplier(typeof data.supplier === 'string' ? data.supplier : '');
+      setScannedDate(sanitizeIsoDate(data.date, fallbackDate));
+      setScannedItems(safeItems);
+      setHasScanned(true);
+    } catch (err) {
+      setScanError(
+        err instanceof Error ? err.message : '명세서 분석 중 알 수 없는 오류가 발생했습니다.'
+      );
     } finally {
       setIsScanning(false);
     }
   };
 
-  const updateScannedRow = (idx: number, patch: Partial<ScannedInvoiceItem>) => {
+  const updateScannedRow = (
+    idx: number,
+    patch: Partial<ScannedInvoiceItem>,
+    editedField?: 'quantity' | 'unitPrice' | 'totalPrice'
+  ) => {
     setScannedItems((prev) =>
       prev.map((item, i) => {
         if (i !== idx) return item;
-        const next = { ...item, ...patch };
-        if ('quantity' in patch || 'unitPrice' in patch) {
-          next.totalAmount = (next.quantity || 0) * (next.unitPrice || 0);
+        const next: ScannedInvoiceItem = { ...item, ...patch };
+        if (editedField === 'quantity') {
+          if (next.unitPrice !== null) {
+            next.totalPrice = next.quantity * next.unitPrice;
+          } else if (next.totalPrice !== null && next.quantity > 0) {
+            next.unitPrice = Math.round(next.totalPrice / next.quantity);
+          }
+        } else if (editedField === 'unitPrice') {
+          if (next.unitPrice !== null) {
+            next.totalPrice = next.quantity * next.unitPrice;
+          }
+        } else if (editedField === 'totalPrice') {
+          if (next.totalPrice !== null && next.quantity > 0) {
+            next.unitPrice = Math.round(next.totalPrice / next.quantity);
+          }
         }
         return next;
       })
@@ -279,22 +367,36 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setScannedItems((prev) => prev.filter((_, i) => i !== idx));
     setScannedQtyDrafts({});
     setScannedPriceDrafts({});
+    setScannedTotalDrafts({});
   };
 
   const handleConfirmScanned = () => {
     const valid = scannedItems.filter((item) => item.productName.trim() && item.quantity > 0);
-    if (valid.length === 0) return;
+    if (valid.length === 0) {
+      setScanError('일괄 사입 등록할 품목의 제품명과 수량(1개 이상)을 입력해 주세요.');
+      return;
+    }
 
     onAddPurchases(
-      valid.map((item) => ({
-        date: scannedDate || getTodayStr(),
-        productName: item.productName.trim(),
-        quantity: item.quantity,
-        unitPrice: item.unitPrice,
-        totalAmount: item.quantity * item.unitPrice,
-        supplier: scannedSupplier.trim(),
-        source: 'invoice-scan',
-      }))
+      valid.map((item) => {
+        const resolvedUnitPrice =
+          item.unitPrice !== null
+            ? item.unitPrice
+            : item.totalPrice !== null && item.quantity > 0
+              ? Math.round(item.totalPrice / item.quantity)
+              : 0;
+        const resolvedTotalAmount =
+          item.totalPrice !== null ? item.totalPrice : item.quantity * resolvedUnitPrice;
+        return {
+          date: sanitizeIsoDate(scannedDate, getTodayStr()),
+          productName: item.productName.trim(),
+          quantity: item.quantity,
+          unitPrice: resolvedUnitPrice,
+          totalAmount: resolvedTotalAmount,
+          supplier: scannedSupplier.trim(),
+          source: 'invoice-scan',
+        };
+      })
     );
 
     setPreviewUrl('');
@@ -304,6 +406,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setScannedSearch('');
     setScannedQtyDrafts({});
     setScannedPriceDrafts({});
+    setScannedTotalDrafts({});
+    setScanError('');
   };
 
   const filteredScannedRows = useMemo(() => {
@@ -768,7 +872,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                         onClick={() =>
                           setScannedItems((prev) => [
                             ...prev,
-                            { productName: '', quantity: 10, unitPrice: 0, totalAmount: 0 },
+                            { productName: '', quantity: 10, unitPrice: null, totalPrice: null },
                           ])
                         }
                         className="text-xs font-medium text-blue-600 hover:underline whitespace-nowrap cursor-pointer"
@@ -823,9 +927,9 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                         <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                           <tr>
                             <th className="py-2 px-2.5 text-left font-medium">제품명 (수정 가능)</th>
-                            <th className="py-2 px-2 text-right font-medium w-24">수량 (개)</th>
-                            <th className="py-2 px-2 text-right font-medium w-28">단가 (원)</th>
-                            <th className="py-2 px-2.5 text-right font-medium w-24">금액</th>
+                            <th className="py-2 px-2 text-right font-medium w-20">수량 (개)</th>
+                            <th className="py-2 px-2 text-right font-medium w-24">단가 (원)</th>
+                            <th className="py-2 px-2 text-right font-medium w-28">총금액 (원)</th>
                             <th className="py-2 px-2 w-8"></th>
                           </tr>
                         </thead>
@@ -833,7 +937,9 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                           {filteredScannedRows.length === 0 ? (
                             <tr>
                               <td colSpan={5} className="py-6 text-center text-slate-400">
-                                검색 조건과 일치하는 추출 품목이 없습니다.
+                                {scannedItems.length === 0
+                                  ? '추출된 상품 행이 없습니다. 상단 "+ 행 추가" 버튼으로 직접 입력할 수 있습니다.'
+                                  : '검색 조건과 일치하는 추출 품목이 없습니다.'}
                               </td>
                             </tr>
                           ) : (
@@ -845,7 +951,21 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                               const priceDisplay =
                                 scannedPriceDrafts[idx] !== undefined
                                   ? scannedPriceDrafts[idx]
-                                  : String(item.unitPrice);
+                                  : item.unitPrice !== null
+                                    ? String(item.unitPrice)
+                                    : '';
+                              const computedTotal =
+                                item.totalPrice !== null
+                                  ? item.totalPrice
+                                  : item.unitPrice !== null
+                                    ? item.quantity * item.unitPrice
+                                    : null;
+                              const totalDisplay =
+                                scannedTotalDrafts[idx] !== undefined
+                                  ? scannedTotalDrafts[idx]
+                                  : computedTotal !== null
+                                    ? String(computedTotal)
+                                    : '';
 
                               return (
                                 <tr key={idx}>
@@ -864,15 +984,19 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                                   <td className="p-1.5">
                                     <input
                                       type="number"
-                                      min={1}
+                                      min={0}
                                       value={qtyDisplay}
                                       onChange={(e) => {
                                         const raw = e.target.value;
                                         setScannedQtyDrafts((prev) => ({ ...prev, [idx]: raw }));
                                         if (raw !== '') {
-                                          updateScannedRow(idx, {
-                                            quantity: Math.max(0, Math.round(Number(raw) || 0)),
-                                          });
+                                          updateScannedRow(
+                                            idx,
+                                            {
+                                              quantity: Math.max(0, Math.round(Number(raw) || 0)),
+                                            },
+                                            'quantity'
+                                          );
                                         }
                                       }}
                                       onBlur={() => {
@@ -892,13 +1016,20 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                                       min={0}
                                       step={100}
                                       value={priceDisplay}
+                                      placeholder="미입력"
                                       onChange={(e) => {
                                         const raw = e.target.value;
                                         setScannedPriceDrafts((prev) => ({ ...prev, [idx]: raw }));
-                                        if (raw !== '') {
-                                          updateScannedRow(idx, {
-                                            unitPrice: Math.max(0, Math.round(Number(raw) || 0)),
-                                          });
+                                        if (raw === '') {
+                                          updateScannedRow(idx, { unitPrice: null }, 'unitPrice');
+                                        } else {
+                                          updateScannedRow(
+                                            idx,
+                                            {
+                                              unitPrice: Math.max(0, Math.round(Number(raw) || 0)),
+                                            },
+                                            'unitPrice'
+                                          );
                                         }
                                       }}
                                       onBlur={() => {
@@ -912,8 +1043,38 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                                       className="w-full px-2 py-1.5 text-right font-mono-num bg-white border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
                                     />
                                   </td>
-                                  <td className="p-2 text-right font-mono-num font-semibold text-slate-900">
-                                    {formatKRW(item.quantity * item.unitPrice)}
+                                  <td className="p-1.5">
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      step={100}
+                                      value={totalDisplay}
+                                      placeholder="미입력"
+                                      onChange={(e) => {
+                                        const raw = e.target.value;
+                                        setScannedTotalDrafts((prev) => ({ ...prev, [idx]: raw }));
+                                        if (raw === '') {
+                                          updateScannedRow(idx, { totalPrice: null }, 'totalPrice');
+                                        } else {
+                                          updateScannedRow(
+                                            idx,
+                                            {
+                                              totalPrice: Math.max(0, Math.round(Number(raw) || 0)),
+                                            },
+                                            'totalPrice'
+                                          );
+                                        }
+                                      }}
+                                      onBlur={() => {
+                                        setScannedTotalDrafts((prev) => {
+                                          const next = { ...prev };
+                                          delete next[idx];
+                                          return next;
+                                        });
+                                      }}
+                                      aria-label="추출 총금액 수정"
+                                      className="w-full px-2 py-1.5 text-right font-mono-num font-semibold text-slate-900 bg-white border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                    />
                                   </td>
                                   <td className="p-1.5 text-center">
                                     <button
@@ -938,7 +1099,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                         검토 합계 ({scannedItems.length}건):{' '}
                         <strong className="text-sm font-bold text-rose-700 font-mono-num">
                           {formatKRW(
-                            scannedItems.reduce((acc, it) => acc + it.quantity * it.unitPrice, 0)
+                            scannedItems.reduce(
+                              (acc, it) =>
+                                acc + (it.totalPrice ?? it.quantity * (it.unitPrice ?? 0)),
+                              0
+                            )
                           )}
                         </strong>
                       </span>

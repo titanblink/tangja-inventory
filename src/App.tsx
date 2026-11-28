@@ -719,7 +719,8 @@ export default function App() {
       ...item,
       id: `pur-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
       productName: normalizeProductName(item.productName),
-      totalAmount: item.quantity * item.unitPrice,
+      totalAmount:
+        item.totalAmount > 0 ? Math.round(item.totalAmount) : item.quantity * item.unitPrice,
       createdAt: nowIso,
     }));
 

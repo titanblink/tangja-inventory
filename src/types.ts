@@ -146,8 +146,8 @@ export interface ReplenishmentAlert {
 export interface ScannedInvoiceItem {
   productName: string;
   quantity: number;
-  unitPrice: number;
-  totalAmount: number;
+  unitPrice: number | null;
+  totalPrice: number | null;
 }
 
 export interface ScannedInvoiceResult {
