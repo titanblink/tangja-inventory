@@ -1,0 +1,6 @@
+{
+  "name": "크레인노트 - 인형뽑기 사입·재고·매출 관리",
+  "description": "인형뽑기 오락실의 월별 사입, 창고 및 기계 재고, 일일 공급액, 기계별 매출과 수익금을 통합 관리하는 다이어리형 운영 앱",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

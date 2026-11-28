@@ -1,0 +1,202 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 4.1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Phase 3: Hardened global primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isParentStoreOwner(storeId) {
+      return isVerified()
+        && isValidId(storeId)
+        && exists(/databases/$(database)/documents/stores/$(storeId))
+        && get(/databases/$(database)/documents/stores/$(storeId)).data.ownerId == request.auth.uid;
+    }
+
+    function isValidDateString(val) {
+      return val is string && val.size() == 10 && val.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    // Entity validation helpers (no existing() or diff() inside helpers)
+    function isValidStore(data) {
+      return data.keys().hasAll(['ownerId', 'storeName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'storeName', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 80
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMachine(data) {
+      return data.keys().hasAll(['ownerId', 'machineId', 'name', 'active', 'type', 'slots', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'machineId', 'name', 'active', 'type', 'slots', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.machineId is int && data.machineId >= 1 && data.machineId <= 20
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.active is bool
+        && data.type in ['single', 'quad', 'locker']
+        && data.slots is list
+        && data.slots.size() >= 1
+        && data.slots.size() <= 40
+        && data.slots[0] is map
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPurchase(data) {
+      return data.keys().hasAll([
+          'ownerId', 'date', 'productName', 'quantity', 'unitPrice',
+          'totalAmount', 'supplier', 'source', 'memo', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'date', 'productName', 'quantity', 'unitPrice',
+          'totalAmount', 'supplier', 'source', 'memo', 'createdAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidDateString(data.date)
+        && data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 100
+        && data.quantity is int && data.quantity >= 1 && data.quantity <= 1000000
+        && data.unitPrice is int && data.unitPrice >= 0 && data.unitPrice <= 100000000
+        && data.totalAmount is int && data.totalAmount >= 0 && data.totalAmount <= 1000000000
+        && data.supplier is string && data.supplier.size() <= 100
+        && data.source in ['manual', 'invoice-scan']
+        && data.memo is string && data.memo.size() <= 200
+        && data.createdAt is timestamp;
+    }
+
+    function isValidDailyLedger(data) {
+      return data.keys().hasAll(['ownerId', 'date', 'machineRevenues', 'supplyLogs', 'note', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'date', 'machineRevenues', 'supplyLogs', 'note', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidDateString(data.date)
+        && data.machineRevenues is map
+        && data.machineRevenues.size() <= 20
+        && data.supplyLogs is list
+        && data.supplyLogs.size() <= 100
+        && (data.supplyLogs.size() == 0 || data.supplyLogs[0] is map)
+        && data.note is string && data.note.size() <= 300
+        && data.updatedAt is timestamp;
+    }
+
+    // Store root collection
+    match /stores/{storeId} {
+      allow get: if isVerified() && isValidId(storeId) && existing().ownerId == request.auth.uid;
+      allow list: if isVerified() && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isValidId(storeId)
+        && storeId == request.auth.uid
+        && isValidStore(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(storeId)
+        && existing().ownerId == request.auth.uid
+        && isValidStore(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'updatedAt']);
+
+      allow delete: if isVerified() && isValidId(storeId) && existing().ownerId == request.auth.uid;
+
+      // Machines subcollection (#1-#20)
+      match /machines/{machineId} {
+        allow get: if isParentStoreOwner(storeId) && isValidId(machineId) && existing().ownerId == request.auth.uid;
+        allow list: if isVerified() && existing().ownerId == request.auth.uid;
+
+        allow create: if isParentStoreOwner(storeId)
+          && isValidId(machineId)
+          && isValidMachine(incoming())
+          && incoming().updatedAt == request.time;
+
+        allow update: if isParentStoreOwner(storeId)
+          && isValidId(machineId)
+          && existing().ownerId == request.auth.uid
+          && isValidMachine(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().machineId == existing().machineId
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'active', 'type', 'slots', 'updatedAt'])
+          );
+
+        allow delete: if isParentStoreOwner(storeId) && isValidId(machineId) && existing().ownerId == request.auth.uid;
+      }
+
+      // Purchases subcollection
+      match /purchases/{purchaseId} {
+        allow get: if isParentStoreOwner(storeId) && isValidId(purchaseId) && existing().ownerId == request.auth.uid;
+        allow list: if isVerified() && existing().ownerId == request.auth.uid;
+
+        allow create: if isParentStoreOwner(storeId)
+          && isValidId(purchaseId)
+          && isValidPurchase(incoming())
+          && incoming().createdAt == request.time;
+
+        allow update: if isParentStoreOwner(storeId)
+          && isValidId(purchaseId)
+          && existing().ownerId == request.auth.uid
+          && isValidPurchase(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'date', 'productName', 'quantity', 'unitPrice', 'totalAmount', 'supplier', 'memo'
+          ]);
+
+        allow delete: if isParentStoreOwner(storeId) && isValidId(purchaseId) && existing().ownerId == request.auth.uid;
+      }
+
+      // Daily ledgers subcollection
+      match /dailyLedgers/{dateId} {
+        allow get: if isParentStoreOwner(storeId) && isValidId(dateId) && existing().ownerId == request.auth.uid;
+        allow list: if isVerified() && existing().ownerId == request.auth.uid;
+
+        allow create: if isParentStoreOwner(storeId)
+          && isValidId(dateId)
+          && isValidDailyLedger(incoming())
+          && incoming().date == dateId
+          && incoming().updatedAt == request.time;
+
+        allow update: if isParentStoreOwner(storeId)
+          && isValidId(dateId)
+          && existing().ownerId == request.auth.uid
+          && isValidDailyLedger(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().date == existing().date
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'machineRevenues', 'supplyLogs', 'note', 'updatedAt'
+          ]);
+
+        allow delete: if isParentStoreOwner(storeId) && isValidId(dateId) && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

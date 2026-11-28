@@ -1,0 +1,101 @@
+/**
+ * Security Rules Verification Suite for CraneNote ("Dirty Dozen" Payloads)
+ * Reference specification matching security_spec.md and firestore.rules.
+ */
+
+export const DIRTY_DOZEN_CASES = [
+  {
+    name: '1. Unauthenticated Store Read',
+    auth: null,
+    operation: 'get',
+    path: '/stores/user123',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '2. Unverified Email Write',
+    auth: { uid: 'user123', token: { email_verified: false } },
+    operation: 'create',
+    path: '/stores/user123',
+    payload: { ownerId: 'user123', storeName: 'Test Arcade' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '3. Identity Spoofing on Store Create',
+    auth: { uid: 'user123', token: { email_verified: true } },
+    operation: 'create',
+    path: '/stores/user123',
+    payload: { ownerId: 'attacker_uid', storeName: 'Test Arcade' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '4. Shadow/Ghost Field Injection on Store',
+    auth: { uid: 'user123', token: { email_verified: true } },
+    operation: 'create',
+    path: '/stores/user123',
+    payload: { ownerId: 'user123', storeName: 'Test Arcade', isAdmin: true },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '5. Client-Forged Timestamp on Store',
+    auth: { uid: 'user123', token: { email_verified: true } },
+    operation: 'create',
+    path: '/stores/user123',
+    payload: { ownerId: 'user123', storeName: 'Test Arcade', createdAt: '2020-01-01T00:00:00Z' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '6. Cross-Tenant Machine Write',
+    auth: { uid: 'attacker_uid', token: { email_verified: true } },
+    operation: 'create',
+    path: '/stores/victim_uid/machines/1',
+    payload: { ownerId: 'attacker_uid', machineId: 1, name: '1번 크레인' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '7. Oversized / Invalid ID Poisoning',
+    auth: { uid: 'user123', token: { email_verified: true } },
+    operation: 'create',
+    path: `/stores/user123/purchases/${'x'.repeat(200)}`,
+    payload: { ownerId: 'user123', productName: '인형' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '8. Unbounded Array Bomb on Machine (>40 slots)',
+    auth: { uid: 'user123', token: { email_verified: true } },
+    operation: 'update',
+    path: '/stores/user123/machines/1',
+    payload: { slots: Array.from({ length: 41 }, (_, i) => ({ slotIndex: i + 1 })) },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '9. Invalid Machine Type Enum',
+    auth: { uid: 'user123', token: { email_verified: true } },
+    operation: 'update',
+    path: '/stores/user123/machines/1',
+    payload: { type: 'unlimited' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '10. Negative Quantity / Invalid Date on Purchase',
+    auth: { uid: 'user123', token: { email_verified: true } },
+    operation: 'create',
+    path: '/stores/user123/purchases/p1',
+    payload: { ownerId: 'user123', date: '2026/11/18', quantity: -5 },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '11. Immutable Owner Change on DailyLedger Update',
+    auth: { uid: 'user123', token: { email_verified: true } },
+    operation: 'update',
+    path: '/stores/user123/dailyLedgers/2026-11-18',
+    payload: { ownerId: 'other_uid' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '12. Unfiltered Collection List Scraping',
+    auth: { uid: 'attacker_uid', token: { email_verified: true } },
+    operation: 'list',
+    path: '/stores/victim_uid/purchases',
+    expected: 'PERMISSION_DENIED',
+  },
+] as const;

@@ -1,0 +1,1885 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { Cloud, CloudOff, LogOut } from 'lucide-react';
+import { TopBar } from './components/TopBar';
+import { MonthlyDiaryView } from './components/MonthlyDiaryView';
+import { DailyDetailView } from './components/DailyDetailView';
+import { MachinesView } from './components/MachinesView';
+import { InventoryView } from './components/InventoryView';
+import { AnalyticsView } from './components/AnalyticsView';
+import { ImeTextInput } from './components/ImeTextInput';
+import {
+  createDefaultMachines,
+  createEmptyState,
+  createInitialSeedState,
+} from './data/seedData';
+import { auth, googleProvider, testFirestoreConnection } from './firebase';
+import {
+  createStoreBranchInFirestore,
+  deleteMachineDoc,
+  deletePurchaseDoc,
+  deletePurchasesBatch,
+  deleteStoreBranchInFirestore,
+  ensureStoreInFirestore,
+  overwriteStoreInFirestore,
+  subscribeStoreFromFirestore,
+  syncDailyLedgerDoc,
+  syncMachineDoc,
+  syncPurchasesBatch,
+  syncStoreName,
+  updatePurchasesBatch,
+} from './services/firestoreSync';
+import type {
+  AppState,
+  AppTab,
+  DailyRecord,
+  InventoryProductEdit,
+  MachineConfig,
+  MachineType,
+  PurchaseRecord,
+  StoreBranch,
+  SupplyLogItem,
+} from './types';
+import {
+  computeInventorySummaries,
+  getAllStores,
+  getSlotLiveMetrics,
+  getTodayStr,
+  lookupProductUnitPrice,
+  normalizeAppState,
+  normalizeProductName,
+  resizeMachineSlots,
+} from './utils/calculations';
+
+const LOCAL_STORAGE_KEY = 'cranenote_state_v1';
+const LOCAL_ACTIVE_STORE_KEY = 'cranenote_active_store_v1';
+const LOCAL_DIRTY_AT_KEY = 'cranenote_dirty_at_v1';
+
+function getSavedActiveStoreId(): string {
+  try {
+    return localStorage.getItem(LOCAL_ACTIVE_STORE_KEY) || 'primary';
+  } catch {
+    return 'primary';
+  }
+}
+
+function mutateActiveBranch(
+  prev: AppState,
+  updater: (branch: StoreBranch) => StoreBranch
+): AppState {
+  const allStores = getAllStores(prev);
+  const activeId = prev.activeStoreId || allStores[0]?.id || 'primary';
+  let nextActive: StoreBranch | null = null;
+
+  const nextStores = allStores.map((b) => {
+    if (b.id !== activeId) return b;
+    nextActive = updater(b);
+    return nextActive;
+  });
+
+  const resolved = nextActive ?? nextStores[0];
+  return {
+    ...prev,
+    storeName: resolved.name,
+    activeStoreId: resolved.id,
+    stores: nextStores,
+    machines: resolved.machines,
+    purchases: resolved.purchases ?? prev.purchases,
+    dailyRecords: resolved.dailyRecords,
+  };
+}
+
+export default function App() {
+  const [state, setState] = useState<AppState | null>(null);
+  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [cloudSynced, setCloudSynced] = useState<boolean>(false);
+  const [authBusy, setAuthBusy] = useState<boolean>(false);
+
+  const [activeTab, setActiveTab] = useState<AppTab>('diary');
+  const [currentYearMonth, setCurrentYearMonth] = useState<string>(() =>
+    getTodayStr().slice(0, 7)
+  );
+  const [selectedDate, setSelectedDate] = useState<string>(getTodayStr());
+  const [inventoryFocusedDate, setInventoryFocusedDate] = useState<string>('');
+  const [inventoryInputMode, setInventoryInputMode] = useState<'manual' | 'scan'>('manual');
+  const [toastMessage, setToastMessage] = useState<string>('');
+  const [confirmResetMode, setConfirmResetMode] = useState<'none' | 'seed' | 'empty'>('none');
+
+  const saveTimerRef = useRef<number | null>(null);
+  const stateRef = useRef<AppState | null>(null);
+  const activeStoreIdRef = useRef<string>(getSavedActiveStoreId());
+  stateRef.current = state;
+  if (state?.activeStoreId) {
+    activeStoreIdRef.current = state.activeStoreId;
+  }
+
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    window.setTimeout(() => {
+      setToastMessage((prev) => (prev === msg ? '' : prev));
+    }, 3000);
+  }, []);
+
+  // 1. Validate Firestore connectivity on boot & track Firebase Auth state
+  useEffect(() => {
+    testFirestoreConnection();
+    const unsubAuth = onAuthStateChanged(auth, (firebaseUser) => {
+      setUser(firebaseUser);
+      setAuthReady(true);
+    });
+    return () => unsubAuth();
+  }, []);
+
+  // 2. Load initial local/Express state while auth resolves
+  useEffect(() => {
+    let cancelled = false;
+    async function load() {
+      const preferredId = getSavedActiveStoreId();
+      const cached = localStorage.getItem(LOCAL_STORAGE_KEY);
+      const dirtyAtRaw = Number(localStorage.getItem(LOCAL_DIRTY_AT_KEY) || '0');
+      const hasRecentLocalEdit =
+        Boolean(cached) && Number.isFinite(dirtyAtRaw) && Date.now() - dirtyAtRaw < 15000;
+
+      if (hasRecentLocalEdit && cached) {
+        try {
+          const parsedLocal = normalizeAppState(JSON.parse(cached) as AppState, preferredId);
+          if (!cancelled) {
+            setState(parsedLocal);
+            setIsLoading(false);
+          }
+          // Flush any un-synced local state to server
+          fetch('/api/state', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(parsedLocal),
+            keepalive: true,
+          })
+            .then((res) => {
+              if (res.ok) localStorage.removeItem(LOCAL_DIRTY_AT_KEY);
+            })
+            .catch(() => {});
+          return;
+        } catch {
+          // fallback to server load below
+        }
+      }
+
+      try {
+        const res = await fetch('/api/state');
+        if (!res.ok) throw new Error('서버 응답 오류');
+        const raw = (await res.json()) as AppState;
+        const normalized = normalizeAppState(raw, preferredId);
+        if (!cancelled) {
+          setState(normalized);
+          localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(normalized));
+        }
+      } catch {
+        if (!cancelled) {
+          if (cached) {
+            try {
+              setState(normalizeAppState(JSON.parse(cached) as AppState, preferredId));
+            } catch {
+              setState(normalizeAppState(createInitialSeedState(), preferredId));
+            }
+          } else {
+            setState(normalizeAppState(createInitialSeedState(), preferredId));
+          }
+        }
+      } finally {
+        if (!cancelled) {
+          setIsLoading(false);
+        }
+      }
+    }
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // 3. Attach Firestore real-time listeners ONLY when authReady and user is authenticated
+  useEffect(() => {
+    if (!authReady || !user) {
+      setCloudSynced(false);
+      return;
+    }
+
+    let unsubFirestore: (() => void) | null = null;
+    let active = true;
+
+    async function connectCloud() {
+      const seedFallback = stateRef.current ?? createInitialSeedState();
+      await ensureStoreInFirestore(user!.uid, seedFallback);
+      if (!active) return;
+
+      unsubFirestore = subscribeStoreFromFirestore(
+        user!.uid,
+        () => activeStoreIdRef.current,
+        (cloudState) => {
+          setState(cloudState);
+          setCloudSynced(true);
+          try {
+            localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(cloudState));
+            if (cloudState.activeStoreId) {
+              localStorage.setItem(LOCAL_ACTIVE_STORE_KEY, cloudState.activeStoreId);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      );
+    }
+
+    connectCloud().catch((err) => {
+      console.error('Cloud connection error:', err);
+      showToast('클라우드 동기화 연결 중 오류가 발생했습니다.');
+    });
+
+    return () => {
+      active = false;
+      if (unsubFirestore) unsubFirestore();
+    };
+  }, [authReady, user, showToast]);
+
+  // Persist changes to Express/localStorage as well (safe across fast refreshes)
+  const persistLocal = useCallback((nextState: AppState) => {
+    try {
+      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(nextState));
+      localStorage.setItem(LOCAL_DIRTY_AT_KEY, String(Date.now()));
+      if (nextState.activeStoreId) {
+        localStorage.setItem(LOCAL_ACTIVE_STORE_KEY, nextState.activeStoreId);
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+    }
+    saveTimerRef.current = window.setTimeout(() => {
+      fetch('/api/state', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(nextState),
+        keepalive: true,
+      })
+        .then((res) => {
+          if (res.ok) {
+            try {
+              localStorage.removeItem(LOCAL_DIRTY_AT_KEY);
+            } catch {
+              // ignore
+            }
+          }
+        })
+        .catch(() => {
+          // ignore if offline
+        });
+    }, 180);
+  }, []);
+
+  useEffect(() => {
+    const flushPendingSave = () => {
+      if (saveTimerRef.current && stateRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        fetch('/api/state', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(stateRef.current),
+          keepalive: true,
+        }).catch(() => {});
+      }
+    };
+    window.addEventListener('beforeunload', flushPendingSave);
+    return () => window.removeEventListener('beforeunload', flushPendingSave);
+  }, []);
+
+  const updateAppState = useCallback(
+    (updater: (prev: AppState) => AppState) => {
+      setState((prev) => {
+        if (!prev) return prev;
+        const next = updater(prev);
+        persistLocal(next);
+        return next;
+      });
+    },
+    [persistLocal]
+  );
+
+  // Auth Actions
+  const handleGoogleSignIn = async () => {
+    setAuthBusy(true);
+    try {
+      await signInWithPopup(auth, googleProvider);
+      showToast('Google 계정에 연결되어 Firestore 클라우드 동기화가 활성화되었습니다.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '로그인을 완료하지 못했습니다.';
+      showToast(`로그인 실패: ${msg}`);
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    await signOut(auth);
+    setCloudSynced(false);
+    showToast('로그아웃되었습니다. 로컬 장부 모드로 전환됩니다.');
+  };
+
+  // Multi-store Handlers
+  const handleSelectStore = (storeId: string) => {
+    let targetName = '';
+    activeStoreIdRef.current = storeId;
+    updateAppState((prev) => {
+      const normalized = normalizeAppState(prev, storeId);
+      targetName = normalized.storeName;
+      return normalized;
+    });
+    if (targetName) {
+      showToast(`"${targetName}" 매장으로 전환했습니다.`);
+    }
+  };
+
+  const handleAddStore = (rawName: string) => {
+    const cleanName = rawName.trim().slice(0, 80);
+    if (!cleanName) return;
+
+    const newId = `store_${Date.now().toString(36)}`;
+    const newBranch: StoreBranch = {
+      id: newId,
+      name: cleanName,
+      machines: createDefaultMachines(20),
+      purchases: [],
+      dailyRecords: {},
+    };
+
+    activeStoreIdRef.current = newId;
+    updateAppState((prev) => {
+      const existingStores = getAllStores(prev);
+      const nextStores = [...existingStores, newBranch];
+      return {
+        ...prev,
+        storeName: newBranch.name,
+        activeStoreId: newBranch.id,
+        stores: nextStores,
+        machines: newBranch.machines,
+        purchases: [],
+        dailyRecords: newBranch.dailyRecords,
+      };
+    });
+
+    if (user) {
+      createStoreBranchInFirestore(user.uid, newBranch);
+    }
+    showToast(`"${cleanName}" 매장을 추가했습니다. 재고·공급·결산이 매장별로 분리 저장됩니다.`);
+  };
+
+  const handleRenameStore = (storeId: string, rawName: string) => {
+    const cleanName = rawName.trim().slice(0, 80);
+    if (!cleanName) return;
+
+    updateAppState((prev) => {
+      const allStores = getAllStores(prev);
+      const nextStores = allStores.map((b) =>
+        b.id === storeId ? { ...b, name: cleanName } : b
+      );
+      const activeId = prev.activeStoreId || allStores[0]?.id || 'primary';
+      return {
+        ...prev,
+        storeName: activeId === storeId ? cleanName : prev.storeName,
+        stores: nextStores,
+      };
+    });
+
+    if (user) {
+      syncStoreName(user.uid, cleanName, storeId);
+    }
+    showToast(`매장 이름을 "${cleanName}"(으)로 변경했습니다.`);
+  };
+
+  const handleDeleteStore = (storeId: string) => {
+    if (storeId === 'primary') return;
+    let deletedName = '';
+    const currentActiveId = state?.activeStoreId || 'primary';
+    if (currentActiveId === storeId) {
+      activeStoreIdRef.current = 'primary';
+    }
+
+    updateAppState((prev) => {
+      const allStores = getAllStores(prev);
+      if (allStores.length <= 1) return prev;
+      const target = allStores.find((b) => b.id === storeId);
+      deletedName = target?.name || '';
+      const remaining = allStores.filter((b) => b.id !== storeId);
+      const nextActiveId =
+        (prev.activeStoreId || 'primary') === storeId
+          ? remaining[0].id
+          : prev.activeStoreId || remaining[0].id;
+      return normalizeAppState({ ...prev, stores: remaining }, nextActiveId);
+    });
+
+    if (user) {
+      deleteStoreBranchInFirestore(user.uid, storeId);
+    }
+    if (deletedName) {
+      showToast(`"${deletedName}" 매장을 삭제했습니다.`);
+    }
+  };
+
+  // Navigation Handlers
+  const handleSelectDate = (dateStr: string) => {
+    setSelectedDate(dateStr);
+    setCurrentYearMonth(dateStr.slice(0, 7));
+    setActiveTab('day-detail');
+  };
+
+  const handleOpenInventoryForDate = (dateStr: string) => {
+    setInventoryFocusedDate(dateStr);
+    setInventoryInputMode('manual');
+    setActiveTab('inventory');
+  };
+
+  const handleQuickScan = () => {
+    setInventoryFocusedDate('');
+    setInventoryInputMode('scan');
+    setActiveTab('inventory');
+  };
+
+  const handleNavigate = (tab: AppTab) => {
+    if (tab === 'inventory') {
+      setInventoryInputMode('manual');
+    }
+    setActiveTab(tab);
+  };
+
+  // Ledger Mutation Handlers (Scoped to active store + Firestore sync)
+  const handleUpdateMachineRevenue = (
+    dateStr: string,
+    machineId: number,
+    amount: number
+  ) => {
+    const storeId = activeStoreIdRef.current;
+    let updatedRecord: DailyRecord | null = null;
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        const existing = branch.dailyRecords[dateStr] ?? {
+          date: dateStr,
+          machineRevenues: {},
+          supplyLogs: [],
+        };
+        updatedRecord = {
+          ...existing,
+          machineRevenues: {
+            ...existing.machineRevenues,
+            [machineId]: amount,
+          },
+        };
+        return {
+          ...branch,
+          dailyRecords: {
+            ...branch.dailyRecords,
+            [dateStr]: updatedRecord,
+          },
+        };
+      })
+    );
+
+    if (user && updatedRecord) {
+      syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
+    }
+  };
+
+  const handleAddSupplyLog = (dateStr: string, item: Omit<SupplyLogItem, 'id'>) => {
+    const storeId = activeStoreIdRef.current;
+    const newId = `sup-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const cleanName = normalizeProductName(item.productName);
+    let updatedMachine: MachineConfig | null = null;
+    let updatedRecord: DailyRecord | null = null;
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        const existingRecord = branch.dailyRecords[dateStr] ?? {
+          date: dateStr,
+          machineRevenues: {},
+          supplyLogs: [],
+        };
+
+        const nextMachines = branch.machines.map((m) => {
+          if (m.id !== item.machineId) return m;
+          updatedMachine = {
+            ...m,
+            slots: m.slots.map((s) => {
+              if (s.slotIndex !== item.slotIndex) return s;
+              return {
+                ...s,
+                productName: cleanName,
+                unitPrice: item.unitPrice > 0 ? item.unitPrice : s.unitPrice,
+                quantity: Math.max(0, (s.quantity || 0) + item.quantity),
+              };
+            }),
+          };
+          return updatedMachine;
+        });
+
+        updatedRecord = {
+          ...existingRecord,
+          supplyLogs: [
+            ...existingRecord.supplyLogs,
+            {
+              ...item,
+              id: newId,
+              productName: cleanName,
+              totalAmount: item.quantity * item.unitPrice,
+            },
+          ],
+        };
+
+        return {
+          ...branch,
+          machines: nextMachines,
+          dailyRecords: {
+            ...branch.dailyRecords,
+            [dateStr]: updatedRecord,
+          },
+        };
+      })
+    );
+
+    if (user) {
+      if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+      if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
+    }
+
+    showToast(
+      `${item.machineId}번(${item.slotIndex}칸)에 ${cleanName} ${item.quantity}개 공급 완료`
+    );
+  };
+
+  const handleDeleteSupplyLog = (dateStr: string, logId: string) => {
+    const storeId = activeStoreIdRef.current;
+    let updatedMachine: MachineConfig | null = null;
+    let updatedRecord: DailyRecord | null = null;
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        const existingRecord = branch.dailyRecords[dateStr];
+        if (!existingRecord) return branch;
+        const targetLog = existingRecord.supplyLogs.find((l) => l.id === logId);
+        if (!targetLog) return branch;
+
+        const isReturnLog = targetLog.type === 'return';
+        const nextMachines = branch.machines.map((m) => {
+          if (m.id !== targetLog.machineId) return m;
+          updatedMachine = {
+            ...m,
+            slots: m.slots.map((s) => {
+              if (s.slotIndex !== targetLog.slotIndex) return s;
+              if (
+                normalizeProductName(s.productName).toLowerCase() !==
+                normalizeProductName(targetLog.productName).toLowerCase()
+              ) {
+                return s;
+              }
+              return {
+                ...s,
+                quantity: Math.max(
+                  0,
+                  (s.quantity || 0) + (isReturnLog ? targetLog.quantity : -targetLog.quantity)
+                ),
+              };
+            }),
+          };
+          return updatedMachine;
+        });
+
+        updatedRecord = {
+          ...existingRecord,
+          supplyLogs: existingRecord.supplyLogs.filter((l) => l.id !== logId),
+        };
+
+        return {
+          ...branch,
+          machines: nextMachines,
+          dailyRecords: {
+            ...branch.dailyRecords,
+            [dateStr]: updatedRecord,
+          },
+        };
+      })
+    );
+
+    if (user) {
+      if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+      if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
+    }
+
+    showToast('내역을 삭제하고 보관 재고를 되돌렸습니다.');
+  };
+
+  const handleUpdateMachine = (
+    machineId: number,
+    updater: (m: MachineConfig) => MachineConfig
+  ) => {
+    const storeId = activeStoreIdRef.current;
+    let updatedMachine: MachineConfig | null = null;
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => ({
+        ...branch,
+        machines: branch.machines.map((m) => {
+          if (m.id !== machineId) return m;
+          updatedMachine = updater(m);
+          return updatedMachine;
+        }),
+      }))
+    );
+
+    if (user && updatedMachine) {
+      syncMachineDoc(user.uid, updatedMachine, storeId);
+    }
+  };
+
+  const handleChangeMachineType = (machineId: number, newType: MachineType) => {
+    const storeId = activeStoreIdRef.current;
+    let updatedMachine: MachineConfig | null = null;
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => ({
+        ...branch,
+        machines: branch.machines.map((m) => {
+          if (m.id !== machineId || m.type === newType) return m;
+          updatedMachine = {
+            ...m,
+            type: newType,
+            slots: resizeMachineSlots(m.slots, newType),
+          };
+          return updatedMachine;
+        }),
+      }))
+    );
+
+    if (user && updatedMachine) {
+      syncMachineDoc(user.uid, updatedMachine, storeId);
+    }
+  };
+
+  const handleAdjustMachineCount = (delta: number) => {
+    const storeId = activeStoreIdRef.current;
+    let addedMachine: MachineConfig | null = null;
+    let removedMachineId: number | null = null;
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        const currentLen = branch.machines.length;
+        const nextLen = currentLen + delta;
+        if (nextLen < 1 || nextLen > 100) return branch;
+
+        if (delta > 0) {
+          const nextId = currentLen + 1;
+          addedMachine = {
+            id: nextId,
+            name: `${nextId}번`,
+            active: true,
+            type: 'single',
+            slots: resizeMachineSlots([], 'single'),
+          };
+          return {
+            ...branch,
+            machines: [...branch.machines, addedMachine],
+          };
+        } else {
+          removedMachineId = branch.machines[currentLen - 1].id;
+          return {
+            ...branch,
+            machines: branch.machines.slice(0, currentLen - 1),
+          };
+        }
+      })
+    );
+
+    if (user) {
+      if (addedMachine) syncMachineDoc(user.uid, addedMachine, storeId);
+      if (removedMachineId !== null) deleteMachineDoc(user.uid, removedMachineId, storeId);
+    }
+  };
+
+  const handleAddPurchases = (items: Omit<PurchaseRecord, 'id' | 'createdAt'>[]) => {
+    const storeId = activeStoreIdRef.current;
+    const nowIso = new Date().toISOString();
+    const created: PurchaseRecord[] = items.map((item, idx) => ({
+      ...item,
+      id: `pur-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+      productName: normalizeProductName(item.productName),
+      totalAmount: item.quantity * item.unitPrice,
+      createdAt: nowIso,
+    }));
+
+    const priceLookup = new Map<string, number>();
+    for (const c of created) {
+      if (c.unitPrice > 0) {
+        priceLookup.set(c.productName.toLowerCase(), c.unitPrice);
+      }
+    }
+
+    const updatedMachines: MachineConfig[] = [];
+    let activeBranchName = '';
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        activeBranchName = branch.name;
+        const nextMachines = branch.machines.map((m) => {
+          let changed = false;
+          const nextSlots = m.slots.map((s) => {
+            const key = normalizeProductName(s.productName).toLowerCase();
+            const newPrice = priceLookup.get(key);
+            if (newPrice !== undefined && newPrice > 0 && newPrice !== s.unitPrice) {
+              changed = true;
+              return { ...s, unitPrice: newPrice };
+            }
+            return s;
+          });
+          if (changed) {
+            const updated = { ...m, slots: nextSlots };
+            updatedMachines.push(updated);
+            return updated;
+          }
+          return m;
+        });
+        return {
+          ...branch,
+          machines: nextMachines,
+          purchases: [...(branch.purchases ?? prev.purchases), ...created],
+        };
+      })
+    );
+
+    if (user) {
+      syncPurchasesBatch(user.uid, created, storeId);
+      for (const machine of updatedMachines) {
+        syncMachineDoc(user.uid, machine, storeId);
+      }
+    }
+
+    showToast(
+      `${created.length}건의 사입 내역이 "${activeBranchName || state?.storeName || '현재 매장'}" 보관 재고에 등록되었습니다.`
+    );
+  };
+
+  const handleDeletePurchase = (purchaseId: string) => {
+    const storeId = activeStoreIdRef.current;
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => ({
+        ...branch,
+        purchases: (branch.purchases ?? prev.purchases).filter((p) => p.id !== purchaseId),
+      }))
+    );
+    if (user) {
+      deletePurchaseDoc(user.uid, purchaseId, storeId);
+    }
+    showToast('사입 내역을 삭제했습니다.');
+  };
+
+  const handleDeleteInventoryProducts = (productNames: string[]) => {
+    const storeId = activeStoreIdRef.current;
+    const targetKeys = new Set(
+      productNames.map((n) => normalizeProductName(n).toLowerCase()).filter(Boolean)
+    );
+    if (targetKeys.size === 0) return;
+
+    const deletedPurchaseIds: string[] = [];
+    const updatedMachines: MachineConfig[] = [];
+    const updatedLedgers: DailyRecord[] = [];
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        const nextPurchases = (branch.purchases ?? prev.purchases).filter((p) => {
+          const key = normalizeProductName(p.productName).toLowerCase();
+          if (targetKeys.has(key)) {
+            deletedPurchaseIds.push(p.id);
+            return false;
+          }
+          return true;
+        });
+
+        const nextMachines = branch.machines.map((m) => {
+          let machineChanged = false;
+          const nextSlots = m.slots.map((s) => {
+            const key = normalizeProductName(s.productName).toLowerCase();
+            if (!targetKeys.has(key)) return s;
+            machineChanged = true;
+            return {
+              ...s,
+              productName: '',
+              quantity: 0,
+              unitPrice: 0,
+              todayPicked: 0,
+              totalPicked: 0,
+              pickedDate: '',
+              pickedHistory: {},
+            };
+          });
+          if (machineChanged) {
+            const updated = { ...m, slots: nextSlots };
+            updatedMachines.push(updated);
+            return updated;
+          }
+          return m;
+        });
+
+        const nextRecords: Record<string, DailyRecord> = {};
+        for (const [dateKey, rec] of Object.entries(branch.dailyRecords)) {
+          const filteredLogs = rec.supplyLogs.filter(
+            (l) => !targetKeys.has(normalizeProductName(l.productName).toLowerCase())
+          );
+          if (filteredLogs.length !== rec.supplyLogs.length) {
+            const updatedRec = { ...rec, supplyLogs: filteredLogs };
+            nextRecords[dateKey] = updatedRec;
+            updatedLedgers.push(updatedRec);
+          } else {
+            nextRecords[dateKey] = rec;
+          }
+        }
+
+        return {
+          ...branch,
+          machines: nextMachines,
+          purchases: nextPurchases,
+          dailyRecords: nextRecords,
+        };
+      })
+    );
+
+    if (user) {
+      deletePurchasesBatch(user.uid, deletedPurchaseIds, storeId);
+      for (const machine of updatedMachines) {
+        syncMachineDoc(user.uid, machine, storeId);
+      }
+      for (const record of updatedLedgers) {
+        syncDailyLedgerDoc(user.uid, record, storeId);
+      }
+    }
+
+    showToast(`선택한 ${targetKeys.size}개 제품 및 관련 재고 내역을 삭제했습니다.`);
+  };
+
+  const handleEditInventoryProducts = (edits: InventoryProductEdit[]) => {
+    if (edits.length === 0) return;
+    const storeId = activeStoreIdRef.current;
+
+    const createdPurchases: PurchaseRecord[] = [];
+    const updatedPurchasesMap = new Map<string, PurchaseRecord>();
+    const deletedPurchaseIds = new Set<string>();
+    const updatedMachinesMap = new Map<number, MachineConfig>();
+    const updatedLedgersMap = new Map<string, DailyRecord>();
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        let nextPurchases = [...(branch.purchases ?? prev.purchases)];
+        let nextMachines = [...branch.machines];
+        const nextRecords = { ...branch.dailyRecords };
+
+        for (const edit of edits) {
+          const origKey = normalizeProductName(edit.originalName).toLowerCase();
+          const nextName = normalizeProductName(edit.nextName);
+          if (!origKey || !nextName) continue;
+          const nextUnitPrice = Math.max(0, Math.round(Number(edit.unitPrice) || 0));
+          const targetWarehouseQty = Math.round(Number(edit.warehouseQty) || 0);
+
+          // 1. Compute net supplied quantity for active store ONLY
+          let totalSuppliedQty = 0;
+          for (const rec of Object.values(nextRecords)) {
+            for (const log of rec.supplyLogs) {
+              if (normalizeProductName(log.productName).toLowerCase() === origKey) {
+                const sign = log.type === 'return' ? -1 : 1;
+                totalSuppliedQty += sign * (Number(log.quantity) || 0);
+              }
+            }
+          }
+
+          // 2. Rename & update price on matching purchases
+          const matchedPurchaseIds = new Set<string>();
+          let currentPurchasedQty = 0;
+          nextPurchases = nextPurchases.map((p) => {
+            if (normalizeProductName(p.productName).toLowerCase() !== origKey) return p;
+            matchedPurchaseIds.add(p.id);
+            currentPurchasedQty += Number(p.quantity) || 0;
+            const updated: PurchaseRecord = {
+              ...p,
+              productName: nextName,
+              unitPrice: nextUnitPrice,
+              totalAmount: (Number(p.quantity) || 0) * nextUnitPrice,
+            };
+            updatedPurchasesMap.set(updated.id, updated);
+            return updated;
+          });
+
+          // 3. Adjust warehouse quantity if user changed it
+          const targetTotalPurchased = targetWarehouseQty + totalSuppliedQty;
+          const qtyDelta = targetTotalPurchased - currentPurchasedQty;
+
+          if (qtyDelta > 0) {
+            const adjPurchase: PurchaseRecord = {
+              id: `pur-${Date.now()}-adj-${Math.random().toString(36).slice(2, 6)}`,
+              date: getTodayStr(),
+              productName: nextName,
+              quantity: qtyDelta,
+              unitPrice: nextUnitPrice,
+              totalAmount: qtyDelta * nextUnitPrice,
+              supplier: '재고 수정 보정',
+              source: 'manual',
+              memo: '재고 수량 수정 (+)',
+              createdAt: new Date().toISOString(),
+            };
+            nextPurchases.push(adjPurchase);
+            createdPurchases.push(adjPurchase);
+          } else if (qtyDelta < 0) {
+            let remainingToReduce = Math.abs(qtyDelta);
+            const sortedMatching = nextPurchases
+              .filter((p) => matchedPurchaseIds.has(p.id))
+              .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt));
+
+            for (const target of sortedMatching) {
+              if (remainingToReduce <= 0) break;
+              const qty = Math.max(0, Math.round(Number(target.quantity) || 0));
+              if (qty <= remainingToReduce) {
+                remainingToReduce -= qty;
+                deletedPurchaseIds.add(target.id);
+                updatedPurchasesMap.delete(target.id);
+                nextPurchases = nextPurchases.filter((p) => p.id !== target.id);
+              } else {
+                const reducedQty = qty - remainingToReduce;
+                remainingToReduce = 0;
+                nextPurchases = nextPurchases.map((p) => {
+                  if (p.id !== target.id) return p;
+                  const updated: PurchaseRecord = {
+                    ...p,
+                    quantity: reducedQty,
+                    unitPrice: nextUnitPrice,
+                    totalAmount: reducedQty * nextUnitPrice,
+                  };
+                  updatedPurchasesMap.set(updated.id, updated);
+                  return updated;
+                });
+              }
+            }
+          }
+
+          // 4. Rename & update unitPrice across active store's machine slots and supply logs
+          nextMachines = nextMachines.map((m) => {
+            let changed = false;
+            const nextSlots = m.slots.map((s) => {
+              if (normalizeProductName(s.productName).toLowerCase() !== origKey) return s;
+              if (s.productName === nextName && s.unitPrice === nextUnitPrice) return s;
+              changed = true;
+              return {
+                ...s,
+                productName: nextName,
+                unitPrice: nextUnitPrice,
+              };
+            });
+            if (changed) {
+              const updated = { ...m, slots: nextSlots };
+              updatedMachinesMap.set(updated.id, updated);
+              return updated;
+            }
+            return m;
+          });
+
+          for (const [dateKey, rec] of Object.entries(nextRecords)) {
+            let logChanged = false;
+            const nextLogs = rec.supplyLogs.map((l) => {
+              if (normalizeProductName(l.productName).toLowerCase() !== origKey) return l;
+              if (l.productName === nextName && l.unitPrice === nextUnitPrice) return l;
+              logChanged = true;
+              return {
+                ...l,
+                productName: nextName,
+                unitPrice: nextUnitPrice,
+                totalAmount: l.quantity * nextUnitPrice,
+              };
+            });
+            if (logChanged) {
+              const updatedRec = { ...rec, supplyLogs: nextLogs };
+              nextRecords[dateKey] = updatedRec;
+              updatedLedgersMap.set(dateKey, updatedRec);
+            }
+          }
+        }
+
+        return {
+          ...branch,
+          machines: nextMachines,
+          purchases: nextPurchases,
+          dailyRecords: nextRecords,
+        };
+      })
+    );
+
+    if (user) {
+      if (createdPurchases.length > 0) {
+        syncPurchasesBatch(user.uid, createdPurchases, storeId);
+      }
+      if (updatedPurchasesMap.size > 0) {
+        updatePurchasesBatch(user.uid, Array.from(updatedPurchasesMap.values()), storeId);
+      }
+      if (deletedPurchaseIds.size > 0) {
+        deletePurchasesBatch(user.uid, Array.from(deletedPurchaseIds), storeId);
+      }
+      for (const machine of updatedMachinesMap.values()) {
+        syncMachineDoc(user.uid, machine, storeId);
+      }
+      for (const record of updatedLedgersMap.values()) {
+        syncDailyLedgerDoc(user.uid, record, storeId);
+      }
+    }
+
+    showToast(`${edits.length}개 제품의 재고 정보를 수정했습니다.`);
+  };
+
+  const handleQuickReplenishSlot = (
+    dateStr: string,
+    machineId: number,
+    slotIndex: number,
+    productName: string,
+    quantity: number,
+    unitPrice: number
+  ) => {
+    handleAddSupplyLog(dateStr, {
+      machineId,
+      slotIndex,
+      productName,
+      quantity,
+      unitPrice,
+      totalAmount: quantity * unitPrice,
+      type: 'supply',
+    });
+  };
+
+  const handlePickSlot = (dateStr: string, machineId: number, slotIndex: number) => {
+    const storeId = activeStoreIdRef.current;
+    let updatedMachine: MachineConfig | null = null;
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        const nextMachines = branch.machines.map((m) => {
+          if (m.id !== machineId) return m;
+          let changed = false;
+          const nextSlots = m.slots.map((s) => {
+            if (s.slotIndex !== slotIndex) return s;
+            const metrics = getSlotLiveMetrics(s, dateStr);
+            if (metrics.machineStock <= 0) return s;
+            changed = true;
+            const baseHistory =
+              s.pickedHistory ??
+              (s.pickedDate && s.todayPicked ? { [s.pickedDate]: s.todayPicked } : {});
+            const nextTodayPicked = metrics.todayPicked + 1;
+            return {
+              ...s,
+              quantity: Math.max(0, metrics.machineStock - 1),
+              salePrice: metrics.salePrice,
+              todayPicked: nextTodayPicked,
+              totalPicked: metrics.totalPicked + 1,
+              pickedDate: dateStr,
+              pickedHistory: {
+                ...baseHistory,
+                [dateStr]: nextTodayPicked,
+              },
+            };
+          });
+          if (!changed) return m;
+          updatedMachine = { ...m, slots: nextSlots };
+          return updatedMachine;
+        });
+
+        return {
+          ...branch,
+          machines: nextMachines,
+        };
+      })
+    );
+
+    if (user && updatedMachine) {
+      syncMachineDoc(user.uid, updatedMachine, storeId);
+    }
+  };
+
+  const handleSetSlotTodayPicked = (
+    dateStr: string,
+    machineId: number,
+    slotIndex: number,
+    nextTodayPicked: number
+  ) => {
+    const storeId = activeStoreIdRef.current;
+    let updatedMachine: MachineConfig | null = null;
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        const nextMachines = branch.machines.map((m) => {
+          if (m.id !== machineId) return m;
+          let appliedDelta = 0;
+          const nextSlots = m.slots.map((s) => {
+            if (s.slotIndex !== slotIndex) return s;
+            const metrics = getSlotLiveMetrics(s, dateStr);
+            const maxAllowed = metrics.todayPicked + metrics.machineStock;
+            const clampedNext = Math.max(
+              0,
+              Math.min(maxAllowed, Math.round(Number(nextTodayPicked) || 0))
+            );
+            const delta = clampedNext - metrics.todayPicked;
+            if (delta === 0) return s;
+
+            appliedDelta = delta;
+            const baseHistory =
+              s.pickedHistory ??
+              (s.pickedDate && s.todayPicked ? { [s.pickedDate]: s.todayPicked } : {});
+
+            return {
+              ...s,
+              quantity: Math.max(0, metrics.machineStock - delta),
+              salePrice: metrics.salePrice,
+              todayPicked: clampedNext,
+              totalPicked: Math.max(clampedNext, metrics.totalPicked + delta),
+              pickedDate: dateStr,
+              pickedHistory: {
+                ...baseHistory,
+                [dateStr]: clampedNext,
+              },
+            };
+          });
+
+          if (appliedDelta === 0) return m;
+          updatedMachine = { ...m, slots: nextSlots };
+          return updatedMachine;
+        });
+
+        return {
+          ...branch,
+          machines: nextMachines,
+        };
+      })
+    );
+
+    if (user && updatedMachine) {
+      syncMachineDoc(user.uid, updatedMachine, storeId);
+    }
+  };
+
+  const handleSetSlotTodaySupplied = (
+    dateStr: string,
+    machineId: number,
+    slotIndex: number,
+    nextTodaySupplied: number
+  ) => {
+    const storeId = activeStoreIdRef.current;
+    let updatedMachine: MachineConfig | null = null;
+    let updatedRecord: DailyRecord | null = null;
+    let feedbackMsg = '';
+
+    updateAppState((prev) => {
+      const allStores = getAllStores(prev);
+      const activeId = prev.activeStoreId || allStores[0]?.id || 'primary';
+      const branch = allStores.find((b) => b.id === activeId) ?? allStores[0];
+      const machine = branch?.machines.find((m) => m.id === machineId);
+      const slot = machine?.slots.find((s) => s.slotIndex === slotIndex);
+      if (!branch || !machine || !slot) return prev;
+
+      const cleanName = normalizeProductName(slot.productName);
+      const existingRecord = branch.dailyRecords[dateStr] ?? {
+        date: dateStr,
+        machineRevenues: {},
+        supplyLogs: [],
+      };
+
+      const matchingLogs = existingRecord.supplyLogs.filter(
+        (l) => l.machineId === machineId && l.slotIndex === slotIndex && l.type !== 'return'
+      );
+      const prevSuppliedQty = matchingLogs.reduce(
+        (sum, l) => sum + (Number(l.quantity) || 0),
+        0
+      );
+      const targetQty = Math.max(0, Math.round(Number(nextTodaySupplied) || 0));
+      let delta = targetQty - prevSuppliedQty;
+      if (delta === 0) return prev;
+
+      if (delta > 0) {
+        if (!cleanName) {
+          feedbackMsg = '먼저 제품명을 입력해 주세요.';
+          return prev;
+        }
+        const { products } = computeInventorySummaries(prev);
+        const inv = products.find(
+          (p) => p.productName.toLowerCase() === cleanName.toLowerCase()
+        );
+        const warehouseAvailable = inv?.warehouseQty ?? 0;
+        if (warehouseAvailable <= 0) {
+          feedbackMsg = '보관 재고(창고)가 부족하여 공급 수량을 늘릴 수 없습니다.';
+          return prev;
+        }
+        if (delta > warehouseAvailable) {
+          delta = warehouseAvailable;
+          feedbackMsg = `보관 재고(${warehouseAvailable}개) 한도까지 공급 수량을 조정했습니다.`;
+        }
+      }
+
+      const fallbackPrice = lookupProductUnitPrice(cleanName, prev) ?? 0;
+      const effectivePrice =
+        slot.unitPrice > 0
+          ? slot.unitPrice
+          : matchingLogs[matchingLogs.length - 1]?.unitPrice || fallbackPrice;
+
+      let nextLogs = [...existingRecord.supplyLogs];
+      let actualDelta = 0;
+
+      if (delta > 0) {
+        actualDelta = delta;
+        let merged = false;
+        for (let i = nextLogs.length - 1; i >= 0; i--) {
+          const l = nextLogs[i];
+          if (
+            l.type !== 'return' &&
+            l.machineId === machineId &&
+            l.slotIndex === slotIndex &&
+            normalizeProductName(l.productName).toLowerCase() === cleanName.toLowerCase()
+          ) {
+            const newQty = l.quantity + delta;
+            const logPrice = l.unitPrice > 0 ? l.unitPrice : effectivePrice;
+            nextLogs[i] = {
+              ...l,
+              quantity: newQty,
+              unitPrice: logPrice,
+              totalAmount: newQty * logPrice,
+            };
+            merged = true;
+            break;
+          }
+        }
+        if (!merged) {
+          nextLogs.push({
+            id: `sup-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            machineId,
+            slotIndex,
+            productName: cleanName,
+            quantity: delta,
+            unitPrice: effectivePrice,
+            totalAmount: delta * effectivePrice,
+            type: 'supply',
+          });
+        }
+      } else {
+        let remainingToReduce = Math.abs(delta);
+        const updatedLogsReversed: SupplyLogItem[] = [];
+        for (let i = nextLogs.length - 1; i >= 0; i--) {
+          const l = nextLogs[i];
+          if (
+            remainingToReduce > 0 &&
+            l.type !== 'return' &&
+            l.machineId === machineId &&
+            l.slotIndex === slotIndex
+          ) {
+            if (l.quantity <= remainingToReduce) {
+              remainingToReduce -= l.quantity;
+              actualDelta -= l.quantity;
+              continue;
+            } else {
+              const reduced = l.quantity - remainingToReduce;
+              actualDelta -= remainingToReduce;
+              remainingToReduce = 0;
+              updatedLogsReversed.push({
+                ...l,
+                quantity: reduced,
+                totalAmount: reduced * l.unitPrice,
+              });
+              continue;
+            }
+          }
+          updatedLogsReversed.push(l);
+        }
+        nextLogs = updatedLogsReversed.reverse();
+      }
+
+      if (actualDelta === 0) return prev;
+
+      updatedRecord = {
+        ...existingRecord,
+        supplyLogs: nextLogs,
+      };
+
+      return mutateActiveBranch(prev, (b) => {
+        const nextMachines = b.machines.map((m) => {
+          if (m.id !== machineId) return m;
+          updatedMachine = {
+            ...m,
+            slots: m.slots.map((s) =>
+              s.slotIndex === slotIndex
+                ? {
+                    ...s,
+                    quantity: Math.max(0, (s.quantity || 0) + actualDelta),
+                    unitPrice: s.unitPrice > 0 ? s.unitPrice : effectivePrice,
+                  }
+                : s
+            ),
+          };
+          return updatedMachine;
+        });
+
+        return {
+          ...b,
+          machines: nextMachines,
+          dailyRecords: {
+            ...b.dailyRecords,
+            [dateStr]: updatedRecord!,
+          },
+        };
+      });
+    });
+
+    if (user) {
+      if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+      if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
+    }
+
+    if (feedbackMsg) {
+      showToast(feedbackMsg);
+    }
+  };
+
+  const handleExchangeSlotProduct = (
+    dateStr: string,
+    machineId: number,
+    slotIndex: number,
+    payload: {
+      newProductName: string;
+      supplyQty: number;
+      unitPrice: number;
+      salePrice?: number;
+      memo?: string;
+    }
+  ) => {
+    const storeId = activeStoreIdRef.current;
+    const cleanNew = normalizeProductName(payload.newProductName);
+    const cleanSupplyQty = Math.max(0, Math.round(Number(payload.supplyQty) || 0));
+    const cleanMemo = (payload.memo || '').trim().slice(0, 120);
+
+    let updatedMachine: MachineConfig | null = null;
+    let updatedRecord: DailyRecord | null = null;
+    let toastText = '';
+
+    updateAppState((prev) => {
+      const allStores = getAllStores(prev);
+      const activeId = prev.activeStoreId || allStores[0]?.id || 'primary';
+      const branch = allStores.find((b) => b.id === activeId) ?? allStores[0];
+      const machine = branch?.machines.find((m) => m.id === machineId);
+      const slot = machine?.slots.find((s) => s.slotIndex === slotIndex);
+      if (!branch || !machine || !slot) return prev;
+
+      const oldName = normalizeProductName(slot.productName);
+      const oldQty = Math.max(0, Math.round(Number(slot.quantity) || 0));
+      const oldUnitPrice = Math.max(
+        0,
+        Math.round(Number(slot.unitPrice) || lookupProductUnitPrice(oldName, prev) || 0)
+      );
+
+      // Compute available 보관 재고 (accounting for any returned oldQty if same product)
+      if (cleanNew && cleanSupplyQty > 0) {
+        const { products } = computeInventorySummaries(prev);
+        const inv = products.find((p) => p.productName.toLowerCase() === cleanNew.toLowerCase());
+        const baseWarehouse = inv?.warehouseQty ?? 0;
+        const extraSameProduct =
+          oldName && oldName.toLowerCase() === cleanNew.toLowerCase() ? oldQty : 0;
+        if (cleanSupplyQty > baseWarehouse + extraSameProduct) {
+          toastText = `보관 재고가 부족합니다. (현재 보관 재고: ${baseWarehouse + extraSameProduct}개)`;
+          return prev;
+        }
+      }
+
+      const existingRecord = branch.dailyRecords[dateStr] ?? {
+        date: dateStr,
+        machineRevenues: {},
+        supplyLogs: [],
+      };
+      const nextLogs: SupplyLogItem[] = [...existingRecord.supplyLogs];
+      const uidSuffix = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+      // 1) Return remaining machine stock of the old product back to 보관 재고
+      if (oldName && oldQty > 0) {
+        nextLogs.push({
+          id: `ret-${uidSuffix}`,
+          machineId,
+          slotIndex,
+          productName: oldName,
+          quantity: oldQty,
+          unitPrice: oldUnitPrice,
+          totalAmount: oldQty * oldUnitPrice,
+          type: 'return',
+          memo: cleanMemo || (cleanNew ? `제품교환 반납 (→ ${cleanNew})` : '기존 제품 회수 · 반납'),
+        });
+      }
+
+      const resolvedNewUnitPrice = cleanNew
+        ? Math.max(
+            0,
+            Math.round(
+              Number(payload.unitPrice) || lookupProductUnitPrice(cleanNew, prev) || 0
+            )
+          )
+        : 0;
+      const resolvedNewSalePrice = cleanNew
+        ? Math.max(
+            0,
+            Math.round(
+              Number(payload.salePrice) ||
+                (resolvedNewUnitPrice > 0
+                  ? Math.round((resolvedNewUnitPrice * 2) / 500) * 500
+                  : 10000)
+            )
+          )
+        : 0;
+
+      // 2) Supply new product from 보관 재고 into the slot
+      if (cleanNew && cleanSupplyQty > 0) {
+        nextLogs.push({
+          id: `sup-${uidSuffix}`,
+          machineId,
+          slotIndex,
+          productName: cleanNew,
+          quantity: cleanSupplyQty,
+          unitPrice: resolvedNewUnitPrice,
+          totalAmount: cleanSupplyQty * resolvedNewUnitPrice,
+          type: 'supply',
+          memo: cleanMemo || (oldName ? `제품교환 투입 (${oldName} →)` : '제품교환 투입'),
+        });
+      }
+
+      updatedRecord = {
+        ...existingRecord,
+        supplyLogs: nextLogs,
+      };
+
+      if (!cleanNew) {
+        toastText =
+          oldQty > 0
+            ? `${machineId}번(${slotIndex}칸) ${oldName} ${oldQty}개를 보관 재고로 반납하고 칸을 비웠습니다.`
+            : `${machineId}번(${slotIndex}칸) 슬롯을 비웠습니다.`;
+      } else {
+        toastText =
+          oldQty > 0
+            ? `${machineId}번(${slotIndex}칸) ${oldName} ${oldQty}개 반납 후 ${cleanNew} ${cleanSupplyQty}개 세팅 완료`
+            : `${machineId}번(${slotIndex}칸)에 ${cleanNew} ${cleanSupplyQty}개 세팅 완료`;
+      }
+
+      return mutateActiveBranch(prev, (b) => {
+        const nextMachines = b.machines.map((m) => {
+          if (m.id !== machineId) return m;
+          updatedMachine = {
+            ...m,
+            slots: m.slots.map((s) =>
+              s.slotIndex === slotIndex
+                ? {
+                    ...s,
+                    productName: cleanNew,
+                    quantity: cleanNew ? cleanSupplyQty : 0,
+                    unitPrice: resolvedNewUnitPrice,
+                    salePrice: resolvedNewSalePrice,
+                    todayPicked: 0,
+                    totalPicked: 0,
+                    pickedDate: cleanNew ? dateStr : '',
+                    pickedHistory: {},
+                  }
+                : s
+            ),
+          };
+          return updatedMachine;
+        });
+
+        return {
+          ...b,
+          machines: nextMachines,
+          dailyRecords: {
+            ...b.dailyRecords,
+            [dateStr]: updatedRecord!,
+          },
+        };
+      });
+    });
+
+    if (user) {
+      if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+      if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
+    }
+
+    if (toastText) {
+      showToast(toastText);
+    }
+  };
+
+  const handleResetSlot = (machineId: number, slotIndex: number) => {
+    const storeId = activeStoreIdRef.current;
+    let updatedMachine: MachineConfig | null = null;
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => ({
+        ...branch,
+        machines: branch.machines.map((m) => {
+          if (m.id !== machineId) return m;
+          updatedMachine = {
+            ...m,
+            slots: m.slots.map((s) =>
+              s.slotIndex === slotIndex
+                ? {
+                    ...s,
+                    productName: '',
+                    quantity: 0,
+                    unitPrice: 0,
+                    salePrice: 0,
+                    todayPicked: 0,
+                    totalPicked: 0,
+                    pickedDate: '',
+                    pickedHistory: {},
+                  }
+                : s
+            ),
+          };
+          return updatedMachine;
+        }),
+      }))
+    );
+
+    if (user && updatedMachine) {
+      syncMachineDoc(user.uid, updatedMachine, storeId);
+    }
+    showToast(`${machineId}번 ${slotIndex}번 칸의 제품명과 수량을 초기화했습니다.`);
+  };
+
+  const handleResetMachineSlots = (machineId: number) => {
+    const storeId = activeStoreIdRef.current;
+    let updatedMachine: MachineConfig | null = null;
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => ({
+        ...branch,
+        machines: branch.machines.map((m) => {
+          if (m.id !== machineId) return m;
+          updatedMachine = {
+            ...m,
+            slots: m.slots.map((s) => ({
+              ...s,
+              productName: '',
+              quantity: 0,
+              unitPrice: 0,
+              salePrice: 0,
+              todayPicked: 0,
+              totalPicked: 0,
+              pickedDate: '',
+              pickedHistory: {},
+            })),
+          };
+          return updatedMachine;
+        }),
+      }))
+    );
+
+    if (user && updatedMachine) {
+      syncMachineDoc(user.uid, updatedMachine, storeId);
+    }
+    showToast(`${machineId}번 기계의 모든 칸 제품명과 수량을 초기화했습니다.`);
+  };
+
+  const handleUpdateDailyNote = (dateStr: string, note: string) => {
+    const storeId = activeStoreIdRef.current;
+    const cleanNote = note.slice(0, 300);
+    let updatedRecord: DailyRecord | null = null;
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        const existing = branch.dailyRecords[dateStr] ?? {
+          date: dateStr,
+          machineRevenues: {},
+          supplyLogs: [],
+        };
+        updatedRecord = {
+          ...existing,
+          note: cleanNote,
+        };
+        return {
+          ...branch,
+          dailyRecords: {
+            ...branch.dailyRecords,
+            [dateStr]: updatedRecord,
+          },
+        };
+      })
+    );
+
+    if (user && updatedRecord) {
+      syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
+    }
+  };
+
+  const handleResetData = (mode: 'seed' | 'empty') => {
+    const next = normalizeAppState(
+      mode === 'seed' ? createInitialSeedState() : createEmptyState(),
+      'primary'
+    );
+    activeStoreIdRef.current = 'primary';
+    setState(next);
+    persistLocal(next);
+    if (user) {
+      overwriteStoreInFirestore(user.uid, next);
+    }
+    setConfirmResetMode('none');
+    showToast(
+      mode === 'seed'
+        ? '샘플 매장 데이터를 불러왔습니다.'
+        : '빈 장부로 초기화했습니다.'
+    );
+  };
+
+  if (isLoading || !state) {
+    return (
+      <div className="min-h-screen bg-slate-50">
+        <div className="h-16 bg-white border-b border-slate-200" />
+        <main className="max-w-[1440px] mx-auto px-6 py-8 space-y-6">
+          <div className="h-8 w-56 bg-slate-200 rounded animate-pulse" />
+          <div className="grid grid-cols-4 gap-4">
+            <div className="h-28 bg-white border border-slate-200 rounded-xl animate-pulse" />
+            <div className="h-28 bg-white border border-slate-200 rounded-xl animate-pulse" />
+            <div className="h-28 bg-white border border-slate-200 rounded-xl animate-pulse" />
+            <div className="h-28 bg-white border border-slate-200 rounded-xl animate-pulse" />
+          </div>
+          <div className="h-[520px] bg-white border border-slate-200 rounded-xl animate-pulse" />
+        </main>
+      </div>
+    );
+  }
+
+  const allStores = getAllStores(state);
+  const currentStoreId = state.activeStoreId || allStores[0]?.id || 'primary';
+
+  return (
+    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
+      <TopBar
+        activeTab={activeTab}
+        stores={allStores}
+        activeStoreId={currentStoreId}
+        activeStoreName={state.storeName}
+        onSelectStore={handleSelectStore}
+        onAddStore={handleAddStore}
+        onRenameStore={handleRenameStore}
+        onDeleteStore={handleDeleteStore}
+        onNavigate={handleNavigate}
+        onQuickScan={handleQuickScan}
+      />
+
+      {/* Cloud Sync & Auth Bar (below header to keep Top Bar clean) */}
+      <div className="bg-white border-b border-slate-200">
+        <div className="max-w-[1440px] mx-auto px-6 py-2 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2 text-slate-600">
+            {user ? (
+              <>
+                <Cloud className="w-3.5 h-3.5 text-emerald-600" />
+                <span>
+                  Firestore 클라우드 동기화 {cloudSynced ? '연결됨' : '동기화 중'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="font-medium text-slate-800">{user.email}</span>
+              </>
+            ) : (
+              <>
+                <CloudOff className="w-3.5 h-3.5 text-slate-400" />
+                <span>
+                  로컬 저장 모드 · Google 계정으로 로그인하면 클라우드(Firestore)에 실시간 동기화됩니다.
+                </span>
+              </>
+            )}
+          </div>
+
+          <div>
+            {user ? (
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md transition-colors cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>로그아웃</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={!authReady || authBusy}
+                onClick={handleGoogleSignIn}
+                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                <Cloud className="w-3.5 h-3.5" />
+                <span>{authBusy ? '로그인 중...' : 'Google 로그인 · 클라우드 동기화'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-6 py-8">
+        {activeTab === 'diary' && (
+          <MonthlyDiaryView
+            state={state}
+            yearMonth={currentYearMonth}
+            onChangeMonth={setCurrentYearMonth}
+            onSelectDate={handleSelectDate}
+            onOpenInventoryForDate={handleOpenInventoryForDate}
+          />
+        )}
+
+        {activeTab === 'day-detail' && (
+          <DailyDetailView
+            state={state}
+            dateStr={selectedDate}
+            onBackToDiary={() => setActiveTab('diary')}
+            onSelectDate={handleSelectDate}
+            onUpdateMachineRevenue={handleUpdateMachineRevenue}
+            onAddSupplyLog={handleAddSupplyLog}
+            onDeleteSupplyLog={handleDeleteSupplyLog}
+            onUpdateDailyNote={handleUpdateDailyNote}
+            onOpenInventoryForDate={handleOpenInventoryForDate}
+          />
+        )}
+
+        {activeTab === 'machines' && (
+          <MachinesView
+            key={currentStoreId}
+            state={state}
+            onUpdateMachine={handleUpdateMachine}
+            onChangeMachineType={handleChangeMachineType}
+            onAdjustMachineCount={handleAdjustMachineCount}
+            onUpdateMachineRevenue={handleUpdateMachineRevenue}
+            onPickSlot={handlePickSlot}
+            onSetSlotPicked={handleSetSlotTodayPicked}
+            onSetSlotSupplied={handleSetSlotTodaySupplied}
+            onQuickReplenishSlot={handleQuickReplenishSlot}
+            onExchangeSlotProduct={handleExchangeSlotProduct}
+            onResetSlot={handleResetSlot}
+            onResetMachineSlots={handleResetMachineSlots}
+            onDeleteSupplyLog={handleDeleteSupplyLog}
+            onUpdateDailyNote={handleUpdateDailyNote}
+          />
+        )}
+
+        {activeTab === 'inventory' && (
+          <InventoryView
+            state={state}
+            focusedDate={inventoryFocusedDate}
+            initialInputMode={inventoryInputMode}
+            onClearFocusedDate={() => setInventoryFocusedDate('')}
+            onChangeFocusedDate={(d) => setInventoryFocusedDate(d)}
+            onAddPurchases={handleAddPurchases}
+            onDeletePurchase={handleDeletePurchase}
+            onEditInventoryProducts={handleEditInventoryProducts}
+            onDeleteInventoryProducts={handleDeleteInventoryProducts}
+          />
+        )}
+
+        {activeTab === 'analytics' && (
+          <AnalyticsView
+            state={state}
+            yearMonth={currentYearMonth}
+            onChangeMonth={setCurrentYearMonth}
+            onQuickReplenishSlot={handleQuickReplenishSlot}
+          />
+        )}
+      </main>
+
+      {/* Quiet Editorial Footer with Active Store Name & Data Controls */}
+      <footer className="border-t border-slate-200 bg-white mt-12">
+        <div className="max-w-[1440px] mx-auto px-6 py-4 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500">
+          <div className="flex items-center gap-2">
+            <span className="shrink-0">현재 매장명:</span>
+            <div className="w-48">
+              <ImeTextInput
+                key={currentStoreId}
+                value={state.storeName}
+                onChangeValue={(nextName) => {
+                  const clean = nextName.trim();
+                  if (!clean) return;
+                  const display = nextName.slice(0, 80);
+                  updateAppState((prev) => {
+                    const stores = getAllStores(prev).map((b) =>
+                      b.id === currentStoreId ? { ...b, name: display } : b
+                    );
+                    return { ...prev, storeName: display, stores };
+                  });
+                  if (user) {
+                    syncStoreName(user.uid, clean, currentStoreId);
+                  }
+                }}
+                ariaLabel="현재 매장명"
+                className="w-full px-2 py-1 text-xs font-medium text-slate-800 bg-slate-50 border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3">
+            {confirmResetMode === 'none' ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setConfirmResetMode('seed')}
+                  className="hover:text-slate-900 hover:underline cursor-pointer"
+                >
+                  샘플 데이터 복원
+                </button>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() => setConfirmResetMode('empty')}
+                  className="hover:text-rose-700 hover:underline cursor-pointer"
+                >
+                  빈 장부로 초기화
+                </button>
+              </>
+            ) : (
+              <div className="flex items-center gap-2">
+                <span className="text-rose-700 font-medium">
+                  {confirmResetMode === 'seed'
+                    ? '기본 샘플 데이터로 덮어쓸까요?'
+                    : '모든 매장 및 사입/매출 기록을 비울까요?'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleResetData(confirmResetMode)}
+                  className="px-2.5 py-1 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded cursor-pointer"
+                >
+                  확인
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmResetMode('none')}
+                  className="px-2.5 py-1 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
+                >
+                  취소
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </footer>
+
+      {/* Toast Notification */}
+      {toastMessage && (
+        <div
+          role="status"
+          className="fixed bottom-6 right-6 z-50 px-4 py-2.5 bg-slate-900 text-white text-xs font-medium rounded-lg shadow-lg"
+        >
+          {toastMessage}
+        </div>
+      )}
+    </div>
+  );
+}

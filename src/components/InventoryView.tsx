@@ -1,0 +1,1408 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Camera,
+  Upload,
+  Plus,
+  Trash2,
+  Check,
+  Search,
+  Sparkles,
+  X,
+  AlertCircle,
+  Pencil,
+} from 'lucide-react';
+import type {
+  AppState,
+  InventoryProductEdit,
+  PurchaseRecord,
+  ScannedInvoiceItem,
+} from '../types';
+import { scanInvoiceWithFirebaseAI } from '../firebase';
+import {
+  computeInventorySummaries,
+  formatKRW,
+  formatNumber,
+  getKnownProductNames,
+  getTodayStr,
+} from '../utils/calculations';
+import { ImeTextInput } from './ImeTextInput';
+
+interface InventoryViewProps {
+  state: AppState;
+  focusedDate: string; // '' for all dates, or 'YYYY-MM-DD'
+  initialInputMode?: 'manual' | 'scan';
+  onClearFocusedDate: () => void;
+  onChangeFocusedDate: (dateStr: string) => void;
+  onAddPurchases: (items: Omit<PurchaseRecord, 'id' | 'createdAt'>[]) => void;
+  onDeletePurchase: (purchaseId: string) => void;
+  onEditInventoryProducts: (edits: InventoryProductEdit[]) => void;
+  onDeleteInventoryProducts: (productNames: string[]) => void;
+}
+
+interface ProductEditDraft {
+  originalName: string;
+  nextName: string;
+  unitPrice: string;
+  warehouseQty: string;
+  originalWarehouseQty: number;
+  warehouseEdited: boolean;
+  machineQty: number;
+}
+
+export const InventoryView: React.FC<InventoryViewProps> = ({
+  state,
+  focusedDate,
+  initialInputMode = 'manual',
+  onClearFocusedDate,
+  onChangeFocusedDate,
+  onAddPurchases,
+  onDeletePurchase,
+  onEditInventoryProducts,
+  onDeleteInventoryProducts,
+}) => {
+  const [inputMode, setInputMode] = useState<'manual' | 'scan'>(initialInputMode);
+
+  useEffect(() => {
+    setInputMode(initialInputMode);
+  }, [initialInputMode]);
+
+  // Manual form state
+  const [date, setDate] = useState<string>(focusedDate || getTodayStr());
+  const [supplier, setSupplier] = useState<string>('');
+  const [productName, setProductName] = useState<string>('');
+  const [quantity, setQuantity] = useState<string>('20');
+  const [unitPrice, setUnitPrice] = useState<string>('');
+  const [memo, setMemo] = useState<string>('');
+
+  useEffect(() => {
+    if (focusedDate) {
+      setDate(focusedDate);
+    }
+  }, [focusedDate]);
+
+  // Invoice Scanner state
+  const [previewUrl, setPreviewUrl] = useState<string>('');
+  const [imageMime, setImageMime] = useState<string>('image/jpeg');
+  const [isScanning, setIsScanning] = useState<boolean>(false);
+  const [scanError, setScanError] = useState<string>('');
+  const [scannedSupplier, setScannedSupplier] = useState<string>('');
+  const [scannedDate, setScannedDate] = useState<string>(focusedDate || getTodayStr());
+  const [scannedItems, setScannedItems] = useState<ScannedInvoiceItem[]>([]);
+  const [hasScanned, setHasScanned] = useState<boolean>(false);
+  const [scannedSearch, setScannedSearch] = useState<string>('');
+  const [scannedQtyDrafts, setScannedQtyDrafts] = useState<Record<number, string>>({});
+  const [scannedPriceDrafts, setScannedPriceDrafts] = useState<Record<number, string>>({});
+
+  // Live Camera Modal state
+  const [cameraOpen, setCameraOpen] = useState<boolean>(false);
+  const [cameraError, setCameraError] = useState<string>('');
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+
+  // Inventory & History Filters + Selection/Edit Modal
+  const [stockSearch, setStockSearch] = useState<string>('');
+  const [stockFilter, setStockFilter] = useState<'all' | 'low-warehouse' | 'in-machine'>('all');
+  const [selectedProducts, setSelectedProducts] = useState<Set<string>>(() => new Set());
+  const [confirmDeleteSelected, setConfirmDeleteSelected] = useState<boolean>(false);
+  const [editModalOpen, setEditModalOpen] = useState<boolean>(false);
+  const [editDrafts, setEditDrafts] = useState<ProductEditDraft[]>([]);
+
+  const knownProducts = useMemo(() => getKnownProductNames(state), [state]);
+  const { products, totals } = useMemo(() => computeInventorySummaries(state), [state]);
+
+  const manualQtyNum = Math.max(0, Math.round(Number(quantity) || 0));
+  const manualPriceNum = Math.max(0, Math.round(Number(unitPrice) || 0));
+  const manualTotal = manualQtyNum * manualPriceNum;
+
+  const handleManualSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = productName.trim();
+    if (!clean || manualQtyNum <= 0) return;
+
+    onAddPurchases([
+      {
+        date: date || getTodayStr(),
+        productName: clean,
+        quantity: manualQtyNum,
+        unitPrice: manualPriceNum,
+        totalAmount: manualTotal,
+        supplier: supplier.trim(),
+        source: 'manual',
+        memo: memo.trim() || undefined,
+      },
+    ]);
+
+    setProductName('');
+    setQuantity('20');
+    setUnitPrice('');
+    setMemo('');
+  };
+
+  const loadImageFile = (file: File) => {
+    setScanError('');
+    setHasScanned(false);
+    setScannedItems([]);
+    setImageMime(file.type || 'image/jpeg');
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setPreviewUrl(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const stopCamera = () => {
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) {
+        track.stop();
+      }
+      streamRef.current = null;
+    }
+    setCameraOpen(false);
+    setCameraError('');
+  };
+
+  const openLiveCamera = async () => {
+    setCameraError('');
+    setCameraOpen(true);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment' },
+      });
+      streamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+      }
+    } catch {
+      setCameraError(
+        '카메라 접근 권한을 허용하거나, 아래 "파일/촬영 업로드" 버튼을 이용해주세요.'
+      );
+    }
+  };
+
+  const captureFromWebcam = () => {
+    if (!videoRef.current) return;
+    const video = videoRef.current;
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth || 1280;
+    canvas.height = video.videoHeight || 720;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+      setPreviewUrl(dataUrl);
+      setImageMime('image/jpeg');
+      setHasScanned(false);
+      setScannedItems([]);
+      setScanError('');
+    }
+    stopCamera();
+  };
+
+  useEffect(() => {
+    if (cameraOpen && videoRef.current && streamRef.current) {
+      videoRef.current.srcObject = streamRef.current;
+    }
+  }, [cameraOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (streamRef.current) {
+        for (const track of streamRef.current.getTracks()) {
+          track.stop();
+        }
+      }
+    };
+  }, []);
+
+  const analyzeInvoiceWithAI = async () => {
+    if (!previewUrl) return;
+    setIsScanning(true);
+    setScanError('');
+    setScannedQtyDrafts({});
+    setScannedPriceDrafts({});
+    setScannedSearch('');
+
+    const fallbackDate = focusedDate || getTodayStr();
+    try {
+      // Primary: Firebase AI Logic (Gemini Developer API backend)
+      const data = await scanInvoiceWithFirebaseAI(previewUrl, imageMime, fallbackDate);
+      setScannedSupplier(data.supplier || '');
+      setScannedDate(data.date || fallbackDate);
+      setScannedItems(Array.isArray(data.items) ? data.items : []);
+      setHasScanned(true);
+    } catch {
+      // Fallback: Server-side Gemini endpoint if Firebase AI Logic API is not yet enabled on the project
+      try {
+        const res = await fetch('/api/scan-invoice', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            imageBase64: previewUrl,
+            mimeType: imageMime,
+            defaultDate: fallbackDate,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data?.error || '명세서 분석 요청이 실패했습니다.');
+        }
+        setScannedSupplier(data.supplier || '');
+        setScannedDate(data.date || fallbackDate);
+        setScannedItems(Array.isArray(data.items) ? data.items : []);
+        setHasScanned(true);
+      } catch (err) {
+        setScanError(
+          err instanceof Error ? err.message : '명세서 분석 중 오류가 발생했습니다.'
+        );
+      }
+    } finally {
+      setIsScanning(false);
+    }
+  };
+
+  const updateScannedRow = (idx: number, patch: Partial<ScannedInvoiceItem>) => {
+    setScannedItems((prev) =>
+      prev.map((item, i) => {
+        if (i !== idx) return item;
+        const next = { ...item, ...patch };
+        if ('quantity' in patch || 'unitPrice' in patch) {
+          next.totalAmount = (next.quantity || 0) * (next.unitPrice || 0);
+        }
+        return next;
+      })
+    );
+  };
+
+  const handleRemoveScannedRow = (idx: number) => {
+    setScannedItems((prev) => prev.filter((_, i) => i !== idx));
+    setScannedQtyDrafts({});
+    setScannedPriceDrafts({});
+  };
+
+  const handleConfirmScanned = () => {
+    const valid = scannedItems.filter((item) => item.productName.trim() && item.quantity > 0);
+    if (valid.length === 0) return;
+
+    onAddPurchases(
+      valid.map((item) => ({
+        date: scannedDate || getTodayStr(),
+        productName: item.productName.trim(),
+        quantity: item.quantity,
+        unitPrice: item.unitPrice,
+        totalAmount: item.quantity * item.unitPrice,
+        supplier: scannedSupplier.trim(),
+        source: 'invoice-scan',
+      }))
+    );
+
+    setPreviewUrl('');
+    setScannedItems([]);
+    setHasScanned(false);
+    setScannedSupplier('');
+    setScannedSearch('');
+    setScannedQtyDrafts({});
+    setScannedPriceDrafts({});
+  };
+
+  const filteredScannedRows = useMemo(() => {
+    const q = scannedSearch.trim().toLowerCase();
+    return scannedItems
+      .map((item, idx) => ({ item, idx }))
+      .filter(({ item }) => (!q ? true : item.productName.toLowerCase().includes(q)));
+  }, [scannedItems, scannedSearch]);
+
+  const filteredProducts = useMemo(() => {
+    const q = stockSearch.trim().toLowerCase();
+    return products.filter((p) => {
+      if (stockFilter === 'low-warehouse' && p.warehouseQty >= 10) return false;
+      if (stockFilter === 'in-machine' && p.machineQty <= 0) return false;
+      if (q && !p.productName.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [products, stockSearch, stockFilter]);
+
+  // Keep selected set synced with existing products
+  useEffect(() => {
+    const validNames = new Set(products.map((p) => p.productName));
+    setSelectedProducts((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const name of prev) {
+        if (validNames.has(name)) {
+          next.add(name);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [products]);
+
+  const allFilteredSelected =
+    filteredProducts.length > 0 &&
+    filteredProducts.every((p) => selectedProducts.has(p.productName));
+
+  const toggleSelectAllFiltered = () => {
+    setConfirmDeleteSelected(false);
+    setSelectedProducts((prev) => {
+      const next = new Set(prev);
+      if (allFilteredSelected) {
+        for (const p of filteredProducts) {
+          next.delete(p.productName);
+        }
+      } else {
+        for (const p of filteredProducts) {
+          next.add(p.productName);
+        }
+      }
+      return next;
+    });
+  };
+
+  const toggleSelectProduct = (name: string) => {
+    setConfirmDeleteSelected(false);
+    setSelectedProducts((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) {
+        next.delete(name);
+      } else {
+        next.add(name);
+      }
+      return next;
+    });
+  };
+
+  const openEditModalForSelected = () => {
+    const selectedList = products.filter((p) => selectedProducts.has(p.productName));
+    if (selectedList.length === 0) return;
+    setEditDrafts(
+      selectedList.map((p) => ({
+        originalName: p.productName,
+        nextName: p.productName,
+        unitPrice: String(p.latestUnitPrice),
+        warehouseQty: String(Math.max(0, p.warehouseQty)),
+        originalWarehouseQty: p.warehouseQty,
+        warehouseEdited: false,
+        machineQty: p.machineQty,
+      }))
+    );
+    setConfirmDeleteSelected(false);
+    setEditModalOpen(true);
+  };
+
+  const handleSaveProductEdits = (e: React.FormEvent) => {
+    e.preventDefault();
+    const validEdits: InventoryProductEdit[] = editDrafts
+      .filter((d) => d.nextName.trim().length > 0)
+      .map((d) => ({
+        originalName: d.originalName,
+        nextName: d.nextName.trim(),
+        unitPrice: Math.max(0, Math.round(Number(d.unitPrice) || 0)),
+        warehouseQty: d.warehouseEdited
+          ? Math.max(0, Math.round(Number(d.warehouseQty) || 0))
+          : d.originalWarehouseQty,
+      }));
+    if (validEdits.length === 0) return;
+    onEditInventoryProducts(validEdits);
+    setEditModalOpen(false);
+    setSelectedProducts(new Set());
+  };
+
+  const handleConfirmDeleteSelected = () => {
+    const names = Array.from(selectedProducts);
+    if (names.length === 0) return;
+    onDeleteInventoryProducts(names);
+    setSelectedProducts(new Set());
+    setConfirmDeleteSelected(false);
+  };
+
+  const purchaseHistory = useMemo(() => {
+    return [...state.purchases]
+      .filter((p) => (focusedDate ? p.date === focusedDate : true))
+      .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt));
+  }, [state.purchases, focusedDate]);
+
+  const focusedPurchaseTotal = useMemo(
+    () => purchaseHistory.reduce((acc, p) => acc + p.totalAmount, 0),
+    [purchaseHistory]
+  );
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div>
+          <p className="text-xs font-medium text-slate-500">
+            [{state.storeName}] 매장 전용 · 보관 재고 · 기계 투입 재고 · 사입 등록 · 명세서 스캔
+          </p>
+          <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">
+            사입 · 재고관리
+          </h1>
+        </div>
+
+        {focusedDate && (
+          <div className="inline-flex items-center gap-2 px-3 py-1.5 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-800">
+            <span className="font-mono-num font-semibold">{focusedDate}</span>
+            <span>사입 내역 필터 적용 중</span>
+            <button
+              type="button"
+              onClick={onClearFocusedDate}
+              className="ml-1 text-blue-600 hover:text-blue-900 font-semibold underline cursor-pointer"
+            >
+              전체 보기
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* 4-Column Dual Stock Valuation Summary */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <p className="text-xs font-medium text-slate-500">보관 재고 (창고 잔여 = 사입 - 순공급)</p>
+          <p className="mt-2 text-2xl font-bold text-slate-900 font-mono-num">
+            {formatKRW(totals.warehouseAmount)}
+          </p>
+          <p className="mt-1 text-xs text-slate-500 font-mono-num">
+            보관 수량 {formatNumber(totals.warehouseQty)}개
+          </p>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <p className="text-xs font-medium text-slate-500">
+            기계 투입 재고 (1~{state.machines.length}번 슬롯 잔여 합계)
+          </p>
+          <p className="mt-2 text-2xl font-bold text-blue-700 font-mono-num">
+            {formatKRW(totals.machineAmount)}
+          </p>
+          <p className="mt-1 text-xs text-slate-500 font-mono-num">
+            투입 수량 {formatNumber(totals.machineQty)}개
+          </p>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <p className="text-xs font-medium text-slate-500">총 합계 재고 (창고 + 기계)</p>
+          <p className="mt-2 text-2xl font-bold text-emerald-700 font-mono-num">
+            {formatKRW(totals.combinedAmount)}
+          </p>
+          <p className="mt-1 text-xs text-slate-500 font-mono-num">
+            전체 합계 {formatNumber(totals.combinedQty)}개
+          </p>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <p className="text-xs font-medium text-slate-500">
+            {focusedDate ? `${focusedDate} 사입액` : '누적 총 사입액'}
+          </p>
+          <p className="mt-2 text-2xl font-bold text-rose-700 font-mono-num">
+            {formatKRW(focusedDate ? focusedPurchaseTotal : totals.totalPurchasedAmount)}
+          </p>
+          <p className="mt-1 text-xs text-slate-500 font-mono-num">
+            {focusedDate
+              ? `${purchaseHistory.length}건 사입`
+              : `누적 사입 ${formatNumber(totals.totalPurchasedQty)}개`}
+          </p>
+        </div>
+      </div>
+
+      {/* Purchase Entry Section (Manual vs Invoice Scan) */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">사입 제품 등록</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              직접 입력하거나 거래명세서를 촬영/업로드하여 AI로 품목·수량·단가를 자동 입력합니다.
+            </p>
+          </div>
+
+          <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+            <button
+              type="button"
+              onClick={() => setInputMode('manual')}
+              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                inputMode === 'manual'
+                  ? 'bg-white text-slate-900 shadow-xs font-semibold'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              직접 입력
+            </button>
+            <button
+              type="button"
+              onClick={() => setInputMode('scan')}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                inputMode === 'scan'
+                  ? 'bg-white text-slate-900 shadow-xs font-semibold'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Camera className="w-3.5 h-3.5" />
+              <span>명세서 촬영 · 분석 입력</span>
+            </button>
+          </div>
+        </div>
+
+        {inputMode === 'manual' ? (
+          <form onSubmit={handleManualSubmit} className="p-5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3.5 items-end">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  사입 날짜
+                </label>
+                <input
+                  type="date"
+                  value={date}
+                  onChange={(e) => setDate(e.target.value)}
+                  required
+                  className="w-full px-3 py-2 text-sm font-mono-num bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  거래처 (선택)
+                </label>
+                <ImeTextInput
+                  value={supplier}
+                  onChangeValue={setSupplier}
+                  placeholder="예: 해피토이 도매"
+                  ariaLabel="거래처"
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+              </div>
+
+              <div className="lg:col-span-2">
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  제품명
+                </label>
+                <ImeTextInput
+                  value={productName}
+                  onChangeValue={(val) => {
+                    setProductName(val);
+                    if (!unitPrice) {
+                      const matched = products.find(
+                        (p) => p.productName.toLowerCase() === val.trim().toLowerCase()
+                      );
+                      if (matched && matched.latestUnitPrice > 0) {
+                        setUnitPrice(String(matched.latestUnitPrice));
+                      }
+                    }
+                  }}
+                  suggestions={knownProducts}
+                  placeholder="예: 산리오 시나모롤 키링"
+                  required
+                  ariaLabel="사입 제품명"
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  수량 (개)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  value={quantity}
+                  onChange={(e) => setQuantity(e.target.value)}
+                  required
+                  className="w-full px-3 py-2 text-sm font-mono-num bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  단가 (원)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step={100}
+                  value={unitPrice}
+                  onChange={(e) => setUnitPrice(e.target.value)}
+                  placeholder="예: 2800"
+                  required
+                  className="w-full px-3 py-2 text-sm font-mono-num bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+              </div>
+            </div>
+
+            <div className="mt-4 pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-4">
+                <div className="w-64">
+                  <ImeTextInput
+                    value={memo}
+                    onChangeValue={setMemo}
+                    placeholder="메모 (선택 사항)"
+                    ariaLabel="사입 메모"
+                    className="w-full px-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+                <div className="text-xs text-slate-500">
+                  산출 총금액:{' '}
+                  <strong className="text-base font-bold text-rose-700 font-mono-num ml-1">
+                    {formatKRW(manualTotal)}
+                  </strong>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>사입 등록 · 창고 입고</span>
+              </button>
+            </div>
+          </form>
+        ) : (
+          <div className="p-5 space-y-5">
+            {/* Invoice Capture & Upload Controls */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+              <div className="lg:col-span-5 space-y-3">
+                <div className="border border-dashed border-slate-300 rounded-xl p-5 bg-slate-50 text-center">
+                  {previewUrl ? (
+                    <div className="space-y-3">
+                      <img
+                        src={previewUrl}
+                        alt="업로드된 거래명세서 미리보기"
+                        referrerPolicy="no-referrer"
+                        className="max-h-64 mx-auto rounded-lg border border-slate-200 object-contain bg-white"
+                      />
+                      <div className="flex items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPreviewUrl('');
+                            setScannedItems([]);
+                            setHasScanned(false);
+                            setScanError('');
+                          }}
+                          className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer"
+                        >
+                          이미지 교체
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isScanning}
+                          onClick={analyzeInvoiceWithAI}
+                          className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
+                        >
+                          <Sparkles className="w-3.5 h-3.5" />
+                          <span>{isScanning ? '명세서 분석 중...' : '명세서 AI 분석 실행'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="py-4 space-y-3">
+                      <p className="text-sm font-semibold text-slate-800">
+                        거래명세서 사진을 촬영하거나 업로드하세요
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        품목명, 수량, 단가, 거래처를 자동으로 인식하여 표로 정리합니다.
+                      </p>
+                      <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                        <button
+                          type="button"
+                          onClick={openLiveCamera}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                        >
+                          <Camera className="w-3.5 h-3.5" />
+                          <span>카메라 촬영</span>
+                        </button>
+
+                        <label className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer">
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>파일 / 사진 선택</span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              if (f) loadImageFile(f);
+                            }}
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {scanError && (
+                  <div className="flex items-start gap-2 p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{scanError}</span>
+                  </div>
+                )}
+              </div>
+
+              {/* Scanned Items Review Table */}
+              <div className="lg:col-span-7 border border-slate-200 rounded-xl overflow-hidden">
+                <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <span className="text-xs font-semibold text-slate-800">
+                      명세서 추출 결과 검색 · 검토 및 수정
+                    </span>
+                    {hasScanned && (
+                      <span className="ml-2 text-[11px] text-slate-500">
+                        잘못 분석된 제품명·수량·단가를 직접 수정할 수 있습니다
+                      </span>
+                    )}
+                  </div>
+                  {hasScanned && (
+                    <div className="flex items-center gap-2">
+                      <div className="relative w-36">
+                        <Search className="w-3 h-3 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 z-10 pointer-events-none" />
+                        <ImeTextInput
+                          value={scannedSearch}
+                          onChangeValue={setScannedSearch}
+                          placeholder="추출 품목 검색..."
+                          ariaLabel="추출 품목 검색"
+                          className="w-full pl-7 pr-2.5 py-1 text-[11px] bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setScannedItems((prev) => [
+                            ...prev,
+                            { productName: '', quantity: 10, unitPrice: 0, totalAmount: 0 },
+                          ])
+                        }
+                        className="text-xs font-medium text-blue-600 hover:underline whitespace-nowrap cursor-pointer"
+                      >
+                        + 행 추가
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {isScanning ? (
+                  <div className="p-6 space-y-3">
+                    <div className="h-4 bg-slate-100 rounded animate-pulse w-1/3" />
+                    <div className="h-8 bg-slate-100 rounded animate-pulse w-full" />
+                    <div className="h-8 bg-slate-100 rounded animate-pulse w-full" />
+                    <div className="h-8 bg-slate-100 rounded animate-pulse w-4/5" />
+                  </div>
+                ) : !hasScanned ? (
+                  <div className="p-8 text-center text-xs text-slate-500">
+                    왼쪽에서 명세서 이미지를 선택하고 &ldquo;명세서 AI 분석 실행&rdquo; 버튼을 누르면 이곳에 품목별 수량과 단가가 표시됩니다.
+                  </div>
+                ) : (
+                  <div className="p-4 space-y-4">
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                          인식된 거래처
+                        </label>
+                        <ImeTextInput
+                          value={scannedSupplier}
+                          onChangeValue={setScannedSupplier}
+                          placeholder="거래처명"
+                          ariaLabel="인식된 거래처"
+                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                          사입 날짜
+                        </label>
+                        <input
+                          type="date"
+                          value={scannedDate}
+                          onChange={(e) => setScannedDate(e.target.value)}
+                          className="w-full px-2.5 py-1.5 text-xs font-mono-num bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="overflow-visible border border-slate-200 rounded-lg">
+                      <table className="w-full text-xs">
+                        <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                          <tr>
+                            <th className="py-2 px-2.5 text-left font-medium">제품명 (수정 가능)</th>
+                            <th className="py-2 px-2 text-right font-medium w-24">수량 (개)</th>
+                            <th className="py-2 px-2 text-right font-medium w-28">단가 (원)</th>
+                            <th className="py-2 px-2.5 text-right font-medium w-24">금액</th>
+                            <th className="py-2 px-2 w-8"></th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {filteredScannedRows.length === 0 ? (
+                            <tr>
+                              <td colSpan={5} className="py-6 text-center text-slate-400">
+                                검색 조건과 일치하는 추출 품목이 없습니다.
+                              </td>
+                            </tr>
+                          ) : (
+                            filteredScannedRows.map(({ item, idx }) => {
+                              const qtyDisplay =
+                                scannedQtyDrafts[idx] !== undefined
+                                  ? scannedQtyDrafts[idx]
+                                  : String(item.quantity);
+                              const priceDisplay =
+                                scannedPriceDrafts[idx] !== undefined
+                                  ? scannedPriceDrafts[idx]
+                                  : String(item.unitPrice);
+
+                              return (
+                                <tr key={idx}>
+                                  <td className="p-1.5">
+                                    <ImeTextInput
+                                      value={item.productName}
+                                      onChangeValue={(val) =>
+                                        updateScannedRow(idx, { productName: val })
+                                      }
+                                      suggestions={knownProducts}
+                                      placeholder="제품명 수정..."
+                                      ariaLabel="스캔 품목명"
+                                      className="w-full px-2 py-1.5 text-xs bg-white border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                    />
+                                  </td>
+                                  <td className="p-1.5">
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      value={qtyDisplay}
+                                      onChange={(e) => {
+                                        const raw = e.target.value;
+                                        setScannedQtyDrafts((prev) => ({ ...prev, [idx]: raw }));
+                                        if (raw !== '') {
+                                          updateScannedRow(idx, {
+                                            quantity: Math.max(0, Math.round(Number(raw) || 0)),
+                                          });
+                                        }
+                                      }}
+                                      onBlur={() => {
+                                        setScannedQtyDrafts((prev) => {
+                                          const next = { ...prev };
+                                          delete next[idx];
+                                          return next;
+                                        });
+                                      }}
+                                      aria-label="추출 수량 수정"
+                                      className="w-full px-2 py-1.5 text-right font-mono-num bg-white border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                    />
+                                  </td>
+                                  <td className="p-1.5">
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      step={100}
+                                      value={priceDisplay}
+                                      onChange={(e) => {
+                                        const raw = e.target.value;
+                                        setScannedPriceDrafts((prev) => ({ ...prev, [idx]: raw }));
+                                        if (raw !== '') {
+                                          updateScannedRow(idx, {
+                                            unitPrice: Math.max(0, Math.round(Number(raw) || 0)),
+                                          });
+                                        }
+                                      }}
+                                      onBlur={() => {
+                                        setScannedPriceDrafts((prev) => {
+                                          const next = { ...prev };
+                                          delete next[idx];
+                                          return next;
+                                        });
+                                      }}
+                                      aria-label="추출 단가 수정"
+                                      className="w-full px-2 py-1.5 text-right font-mono-num bg-white border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                    />
+                                  </td>
+                                  <td className="p-2 text-right font-mono-num font-semibold text-slate-900">
+                                    {formatKRW(item.quantity * item.unitPrice)}
+                                  </td>
+                                  <td className="p-1.5 text-center">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveScannedRow(idx)}
+                                      aria-label="추출 행 삭제"
+                                      className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                    </button>
+                                  </td>
+                                </tr>
+                              );
+                            })
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    <div className="flex items-center justify-between pt-2">
+                      <span className="text-xs text-slate-600">
+                        검토 합계 ({scannedItems.length}건):{' '}
+                        <strong className="text-sm font-bold text-rose-700 font-mono-num">
+                          {formatKRW(
+                            scannedItems.reduce((acc, it) => acc + it.quantity * it.unitPrice, 0)
+                          )}
+                        </strong>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleConfirmScanned}
+                        disabled={scannedItems.length === 0}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>일괄 사입 등록</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Product Dual Stock Table (Warehouse vs Machine vs Combined) */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">
+              제품별 보관 재고 · 기계 투입 재고 현황 ({filteredProducts.length}종)
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              사입 수량에서 기계 공급(및 교환 반납)을 차감한 보관 재고(창고)와 현재 기계 슬롯에 들어가 있는 투입 재고 합계를 분리 표시합니다.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            {selectedProducts.size > 0 && (
+              <div className="inline-flex items-center gap-2 px-3 py-1 bg-slate-100 border border-slate-200 rounded-lg">
+                <span className="text-xs font-semibold text-slate-800 font-mono-num">
+                  {selectedProducts.size}개 선택됨
+                </span>
+                <button
+                  type="button"
+                  onClick={openEditModalForSelected}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-blue-700 bg-white border border-blue-200 hover:bg-blue-50 rounded-md cursor-pointer"
+                >
+                  <Pencil className="w-3 h-3" />
+                  <span>수정</span>
+                </button>
+                {confirmDeleteSelected ? (
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={handleConfirmDeleteSelected}
+                      className="px-2.5 py-1 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-md cursor-pointer"
+                    >
+                      삭제 확인
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteSelected(false)}
+                      className="px-2 py-1 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-md cursor-pointer"
+                    >
+                      취소
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteSelected(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-rose-700 bg-white border border-rose-200 hover:bg-rose-50 rounded-md cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>삭제</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            <div className="relative w-44">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 z-10 pointer-events-none" />
+              <ImeTextInput
+                value={stockSearch}
+                onChangeValue={setStockSearch}
+                placeholder="제품명 검색..."
+                ariaLabel="재고 제품명 검색"
+                className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+            </div>
+
+            <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+              {(
+                [
+                  { id: 'all', label: '전체' },
+                  { id: 'low-warehouse', label: '창고 부족(10개 미만)' },
+                  { id: 'in-machine', label: '기계 투입 중' },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setStockFilter(f.id)}
+                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                    stockFilter === f.id
+                      ? 'bg-white text-slate-900 shadow-xs font-semibold'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+              <tr>
+                <th className="py-2.5 pl-4 pr-2 w-10 text-center font-medium">
+                  <input
+                    type="checkbox"
+                    checked={allFilteredSelected}
+                    onChange={toggleSelectAllFiltered}
+                    aria-label="전체 제품 선택"
+                    className="rounded border-slate-300 text-blue-600 cursor-pointer"
+                  />
+                </th>
+                <th className="py-2.5 px-3 text-left font-medium">제품명</th>
+                <th className="py-2.5 px-3 text-right font-medium">단가</th>
+                <th className="py-2.5 px-3 text-right font-medium">누적 사입</th>
+                <th className="py-2.5 px-3 text-right font-medium">누적 순공급</th>
+                <th className="py-2.5 px-3 text-right font-medium">보관 재고 (창고)</th>
+                <th className="py-2.5 px-3 text-right font-medium">기계 투입 재고 (잔여)</th>
+                <th className="py-2.5 px-4 text-right font-medium">총 합계 재고</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {filteredProducts.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="py-10 text-center text-slate-500">
+                    조건에 해당하는 재고 품목이 없습니다.
+                  </td>
+                </tr>
+              ) : (
+                filteredProducts.map((p) => {
+                  const isChecked = selectedProducts.has(p.productName);
+                  return (
+                    <tr
+                      key={p.productName}
+                      className={`hover:bg-slate-50/70 ${isChecked ? 'bg-blue-50/40' : ''}`}
+                    >
+                      <td className="py-2.5 pl-4 pr-2 text-center">
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={() => toggleSelectProduct(p.productName)}
+                          aria-label={`${p.productName} 선택`}
+                          className="rounded border-slate-300 text-blue-600 cursor-pointer"
+                        />
+                      </td>
+                      <td className="py-2.5 px-3 font-medium text-slate-900">
+                        {p.productName}
+                        {p.warehouseQty < 10 && (
+                          <span className="ml-2 text-[11px] font-medium text-amber-700">
+                            보관 부족
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono-num text-slate-600">
+                        {formatKRW(p.latestUnitPrice)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono-num text-slate-600">
+                        {formatNumber(p.totalPurchasedQty)}개
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono-num text-amber-700">
+                        {formatNumber(p.totalSuppliedQty)}개
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono-num">
+                        <span
+                          className={`font-semibold ${
+                            p.warehouseQty < 0 ? 'text-rose-700' : 'text-slate-900'
+                          }`}
+                        >
+                          {formatNumber(p.warehouseQty)}개
+                        </span>
+                        <span className="block text-[11px] text-slate-500">
+                          {formatKRW(p.warehouseAmount)}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono-num">
+                        <span className="font-semibold text-blue-700">
+                          {formatNumber(p.machineQty)}개
+                        </span>
+                        <span className="block text-[11px] text-slate-500">
+                          {formatKRW(p.machineAmount)}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono-num">
+                        <span className="font-bold text-emerald-700">
+                          {formatNumber(p.combinedQty)}개
+                        </span>
+                        <span className="block text-[11px] font-semibold text-emerald-700">
+                          {formatKRW(p.combinedAmount)}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Purchase History Table */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-base font-semibold text-slate-900">
+            사입 내역서 ({purchaseHistory.length}건)
+          </h2>
+
+          <div className="flex items-center gap-2">
+            <input
+              type="date"
+              value={focusedDate}
+              onChange={(e) => onChangeFocusedDate(e.target.value)}
+              className="px-2.5 py-1.5 text-xs font-mono-num bg-slate-50 border border-slate-200 rounded-lg"
+            />
+            {focusedDate && (
+              <button
+                type="button"
+                onClick={onClearFocusedDate}
+                className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 border border-slate-200 rounded-lg cursor-pointer"
+              >
+                전체 날짜
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+              <tr>
+                <th className="py-2.5 px-4 text-left font-medium">사입일</th>
+                <th className="py-2.5 px-3 text-left font-medium">거래처</th>
+                <th className="py-2.5 px-3 text-left font-medium">제품명</th>
+                <th className="py-2.5 px-3 text-left font-medium">입력방식</th>
+                <th className="py-2.5 px-3 text-right font-medium">수량</th>
+                <th className="py-2.5 px-3 text-right font-medium">단가</th>
+                <th className="py-2.5 px-4 text-right font-medium">총금액</th>
+                <th className="py-2.5 px-3 text-right font-medium">삭제</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {purchaseHistory.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="py-8 text-center text-slate-500">
+                    해당 조건의 사입 내역이 없습니다.
+                  </td>
+                </tr>
+              ) : (
+                purchaseHistory.map((p) => (
+                  <tr key={p.id} className="hover:bg-slate-50/70">
+                    <td className="py-2.5 px-4 font-mono-num text-slate-600">{p.date}</td>
+                    <td className="py-2.5 px-3 text-slate-600">{p.supplier || '-'}</td>
+                    <td className="py-2.5 px-3 font-medium text-slate-900">{p.productName}</td>
+                    <td className="py-2.5 px-3 text-slate-500">
+                      {p.source === 'invoice-scan' ? '명세서 스캔' : '직접 입력'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono-num text-slate-700">
+                      {formatNumber(p.quantity)}개
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono-num text-slate-600">
+                      {formatKRW(p.unitPrice)}
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono-num font-semibold text-rose-700">
+                      {formatKRW(p.totalAmount)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right">
+                      <button
+                        type="button"
+                        onClick={() => onDeletePurchase(p.id)}
+                        aria-label="사입 내역 삭제"
+                        className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Live Webcam Capture Modal */}
+      {cameraOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-lg w-full overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-900">거래명세서 카메라 촬영</h3>
+              <button
+                type="button"
+                onClick={stopCamera}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-3">
+              {cameraError ? (
+                <div className="p-6 text-center text-xs text-rose-700 bg-rose-50 rounded-lg">
+                  {cameraError}
+                </div>
+              ) : (
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  playsInline
+                  className="w-full rounded-lg bg-slate-900 aspect-video object-cover"
+                />
+              )}
+            </div>
+
+            <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={stopCamera}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg cursor-pointer"
+              >
+                취소
+              </button>
+              {!cameraError && (
+                <button
+                  type="button"
+                  onClick={captureFromWebcam}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  <span>사진 찍기</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Checked Products Edit Modal */}
+      {editModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveProductEdits}
+            className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full overflow-hidden shadow-xl"
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  선택 제품 정보 수정 ({editDrafts.length}건)
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  제품명, 사입 단가, 창고 보관 재고 수량을 수정하면 전체 매장 및 장부에 반영됩니다.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditModalOpen(false)}
+                aria-label="수정 창 닫기"
+                className="p-1 text-slate-400 hover:text-slate-700 rounded cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 max-h-[60vh] overflow-y-auto clean-scroll">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                  <tr>
+                    <th className="py-2 px-2.5 text-left font-medium">제품명</th>
+                    <th className="py-2 px-2 text-right font-medium w-28">단가 (원)</th>
+                    <th className="py-2 px-2 text-right font-medium w-28">창고 재고 (개)</th>
+                    <th className="py-2 px-2.5 text-right font-medium w-24">기계 재고</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {editDrafts.map((draft, idx) => (
+                    <tr key={draft.originalName}>
+                      <td className="p-2">
+                        <ImeTextInput
+                          value={draft.nextName}
+                          onChangeValue={(val) =>
+                            setEditDrafts((prev) =>
+                              prev.map((d, i) => (i === idx ? { ...d, nextName: val } : d))
+                            )
+                          }
+                          required
+                          ariaLabel={`${draft.originalName} 제품명 수정`}
+                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        />
+                      </td>
+                      <td className="p-2">
+                        <input
+                          type="number"
+                          min={0}
+                          step={100}
+                          value={draft.unitPrice}
+                          onChange={(e) =>
+                            setEditDrafts((prev) =>
+                              prev.map((d, i) =>
+                                i === idx ? { ...d, unitPrice: e.target.value } : d
+                              )
+                            )
+                          }
+                          aria-label={`${draft.originalName} 단가 수정`}
+                          className="w-full px-2.5 py-1.5 text-xs text-right font-mono-num bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        />
+                      </td>
+                      <td className="p-2">
+                        <input
+                          type="number"
+                          min={0}
+                          value={draft.warehouseQty}
+                          onChange={(e) =>
+                            setEditDrafts((prev) =>
+                              prev.map((d, i) =>
+                                i === idx
+                                  ? { ...d, warehouseQty: e.target.value, warehouseEdited: true }
+                                  : d
+                              )
+                            )
+                          }
+                          aria-label={`${draft.originalName} 창고 재고 수량 수정`}
+                          className="w-full px-2.5 py-1.5 text-xs text-right font-mono-num bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        />
+                      </td>
+                      <td className="p-2 text-right font-mono-num text-slate-500">
+                        {formatNumber(draft.machineQty)}개
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditModalOpen(false)}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer"
+              >
+                취소
+              </button>
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>수정 저장</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};

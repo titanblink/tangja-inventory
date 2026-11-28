@@ -1,0 +1,210 @@
+{
+  "entities": {
+    "Store": {
+      "title": "Store",
+      "description": "Arcade store configuration owned by an authenticated user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the store owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "storeName": {
+          "type": "string",
+          "description": "Display name of the claw-machine arcade.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": ["ownerId", "storeName", "createdAt", "updatedAt"]
+    },
+    "Machine": {
+      "title": "Machine",
+      "description": "Claw machine configuration (#1-#20) and current slot stock.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "machineId": {
+          "type": "integer",
+          "description": "Machine number from 1 to 20."
+        },
+        "name": {
+          "type": "string",
+          "description": "Machine display name.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the machine is currently active."
+        },
+        "type": {
+          "type": "string",
+          "enum": ["single", "quad", "locker"],
+          "description": "Machine slot capacity type (1, 4, or 40 slots)."
+        },
+        "slots": {
+          "type": "array",
+          "description": "Bounded list (<= 40) of machine slots including productName, quantity (machineStock), unitPrice, salePrice, parLevel, totalPicked, todayPicked, pickedDate, and pickedHistory."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["ownerId", "machineId", "name", "active", "type", "slots", "updatedAt"]
+    },
+    "Purchase": {
+      "title": "Purchase",
+      "description": "Inventory purchase record from manual entry or invoice scan.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "date": {
+          "type": "string",
+          "description": "Purchase date in YYYY-MM-DD format.",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "productName": {
+          "type": "string",
+          "description": "Purchased product name.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "quantity": {
+          "type": "integer",
+          "description": "Purchased quantity."
+        },
+        "unitPrice": {
+          "type": "integer",
+          "description": "Unit purchase price in KRW."
+        },
+        "totalAmount": {
+          "type": "integer",
+          "description": "Total purchase amount in KRW."
+        },
+        "supplier": {
+          "type": "string",
+          "description": "Supplier or vendor name.",
+          "minLength": 0,
+          "maxLength": 100
+        },
+        "source": {
+          "type": "string",
+          "enum": ["manual", "invoice-scan"],
+          "description": "How this purchase was recorded."
+        },
+        "memo": {
+          "type": "string",
+          "description": "Optional note.",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "date",
+        "productName",
+        "quantity",
+        "unitPrice",
+        "totalAmount",
+        "supplier",
+        "source",
+        "memo",
+        "createdAt"
+      ]
+    },
+    "DailyLedger": {
+      "title": "DailyLedger",
+      "description": "Daily machine revenue and product supply log ledger.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "date": {
+          "type": "string",
+          "description": "Ledger date in YYYY-MM-DD format.",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "machineRevenues": {
+          "type": "object",
+          "description": "Map of machineId string ('1'..'20') to daily revenue KRW."
+        },
+        "supplyLogs": {
+          "type": "array",
+          "description": "Bounded list (<= 100) of product supplies delivered to machines on this date."
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional daily ledger memo.",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["ownerId", "date", "machineRevenues", "supplyLogs", "note", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/stores/{storeId}": {
+      "schema": { "$ref": "#/entities/Store" },
+      "description": "Store branch document owned by an authenticated arcade operator (primary store uses uid; additional branches use uid__branchId)."
+    },
+    "/stores/{storeId}/machines/{machineId}": {
+      "schema": { "$ref": "#/entities/Machine" },
+      "description": "Machine configurations (#1-#100) and current prize slots for this store branch."
+    },
+    "/stores/{storeId}/purchases/{purchaseId}": {
+      "schema": { "$ref": "#/entities/Purchase" },
+      "description": "Store-isolated inventory purchase entries (manual or scanned invoices) stored per store branch."
+    },
+    "/stores/{storeId}/dailyLedgers/{dateId}": {
+      "schema": { "$ref": "#/entities/DailyLedger" },
+      "description": "Daily machine revenues and supply logs for this store branch keyed by YYYY-MM-DD."
+    }
+  }
+}

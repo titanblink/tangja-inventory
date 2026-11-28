@@ -1,0 +1,166 @@
+export type MachineType = 'single' | 'quad' | 'locker';
+
+export interface MachineSlot {
+  slotIndex: number; // 1-based index: 1 for single, 1..4 for quad, 1..40 for locker
+  productName: string;
+  quantity: number; // machineStock (현재 기계 내 잔여 수량)
+  unitPrice: number; // 사입 단가 (auto-fetched from purchase inventory)
+  parLevel: number; // recommended minimum stock inside slot
+  salePrice?: number; // 판매가 (1회 뽑힘 매출 기준 금액)
+  totalPicked?: number; // 누적 뽑힌 횟수
+  todayPicked?: number; // 금일 뽑힌 횟수
+  pickedDate?: string; // todayPicked 기준 날짜 (YYYY-MM-DD)
+  pickedHistory?: Record<string, number>; // 날짜별(YYYY-MM-DD) 뽑힌 횟수 분리 저장
+}
+
+export interface MachineConfig {
+  id: number; // 1 to 20
+  name: string;
+  active: boolean; // 사용 (true) / 미사용 (false)
+  type: MachineType; // 'single' (1종류형) | 'quad' (4종류형) | 'locker' (관물대 40종)
+  slots: MachineSlot[];
+  memo?: string;
+}
+
+export interface PurchaseRecord {
+  id: string;
+  date: string; // YYYY-MM-DD
+  productName: string;
+  quantity: number;
+  unitPrice: number;
+  totalAmount: number;
+  supplier: string;
+  source: 'manual' | 'invoice-scan';
+  memo?: string;
+  createdAt: string;
+}
+
+export interface SupplyLogItem {
+  id: string;
+  machineId: number; // 1 to 20
+  slotIndex: number;
+  productName: string;
+  quantity: number;
+  unitPrice: number;
+  totalAmount: number;
+  type?: 'supply' | 'return'; // 'supply' (공급) | 'return' (제품교환 반납/회수 -> 보관재고로 복귀)
+  memo?: string;
+}
+
+export interface DailyRecord {
+  date: string; // YYYY-MM-DD
+  machineRevenues: Record<number, number>; // machineId -> daily revenue KRW
+  supplyLogs: SupplyLogItem[];
+  note?: string;
+}
+
+export interface StoreBranch {
+  id: string;
+  name: string;
+  machines: MachineConfig[];
+  purchases?: PurchaseRecord[];
+  dailyRecords: Record<string, DailyRecord>;
+}
+
+export interface AppState {
+  storeName: string; // active store display name
+  activeStoreId?: string; // active store id (defaults to 'primary')
+  stores?: StoreBranch[]; // all registered stores (each isolated with its own purchases/machines/dailyRecords)
+  machines: MachineConfig[]; // active store's machines
+  purchases: PurchaseRecord[]; // active store's purchases
+  dailyRecords: Record<string, DailyRecord>; // active store's dailyRecords
+}
+
+export interface DaySummary {
+  date: string;
+  revenue: number; // 매출액 (sum of machine revenues)
+  supplyAmount: number; // 공급액 (sum of supplyLogs.totalAmount)
+  profit: number; // 수익금 (매출액 - 공급액)
+  purchaseAmount: number; // 사입액 (sum of purchases on this date)
+  supplyCount: number; // total qty supplied
+  hasData: boolean;
+}
+
+export interface ProductInventorySummary {
+  productName: string;
+  latestUnitPrice: number;
+  avgUnitPrice: number;
+  totalPurchasedQty: number;
+  totalPurchasedAmount: number;
+  totalSuppliedQty: number;
+  warehouseQty: number; // 총 사입 - 누적 투입 (창고 보관 수량)
+  warehouseAmount: number; // 창고 보관 금액
+  machineQty: number; // 현재 기계(사용/전체)에 남아있는 수량
+  machineAmount: number; // 현재 기계 투입 재고 금액
+  combinedQty: number; // 창고 + 기계 합계 수량
+  combinedAmount: number; // 창고 + 기계 합계 금액
+  lastPurchaseDate: string;
+}
+
+export interface MachineAnalytics {
+  machineId: number;
+  name: string;
+  active: boolean;
+  type: MachineType;
+  monthRevenue: number;
+  monthSupplyAmount: number;
+  monthSupplyQty: number;
+  monthProfit: number;
+  profitMarginPct: number;
+  currentStockQty: number;
+  currentStockAmount: number;
+  lowSlotCount: number;
+}
+
+export interface MachineProfitabilityItem {
+  rank: number;
+  machineId: number;
+  name: string;
+  active: boolean;
+  type: MachineType;
+  totalRevenue: number;
+  totalSupplyCost: number;
+  totalSupplyQty: number;
+  netProfit: number;
+  costRatioPct: number;
+  profitMarginPct: number;
+  roiPct: number;
+  currentStockQty: number;
+  currentStockAmount: number;
+  activeDaysCount: number;
+}
+
+export interface ReplenishmentAlert {
+  machineId: number;
+  machineName: string;
+  machineType: MachineType;
+  slotIndex: number;
+  productName: string;
+  currentQty: number;
+  parLevel: number;
+  deficit: number;
+  warehouseAvailable: number;
+  unitPrice: number;
+}
+
+export interface ScannedInvoiceItem {
+  productName: string;
+  quantity: number;
+  unitPrice: number;
+  totalAmount: number;
+}
+
+export interface ScannedInvoiceResult {
+  supplier: string;
+  date: string;
+  items: ScannedInvoiceItem[];
+}
+
+export interface InventoryProductEdit {
+  originalName: string;
+  nextName: string;
+  unitPrice: number;
+  warehouseQty: number;
+}
+
+export type AppTab = 'diary' | 'day-detail' | 'machines' | 'inventory' | 'analytics';
