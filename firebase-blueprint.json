@@ -59,7 +59,7 @@
         },
         "type": {
           "type": "string",
-          "enum": ["single", "quad", "locker"],
+          "enum": ["single", "rotating", "quad", "locker"],
           "description": "Machine slot capacity type (1, 4, or 40 slots)."
         },
         "slots": {

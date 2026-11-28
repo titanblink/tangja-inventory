@@ -56,7 +56,7 @@ service cloud.firestore {
         && data.machineId is int && data.machineId >= 1 && data.machineId <= 100
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
         && data.active is bool
-        && data.type in ['single', 'quad', 'locker']
+        && data.type in ['single', 'rotating', 'quad', 'locker']
         && data.slots is list
         && data.slots.size() >= 1
         && data.slots.size() <= 40

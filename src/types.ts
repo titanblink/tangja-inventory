@@ -1,7 +1,7 @@
-export type MachineType = 'single' | 'quad' | 'locker';
+export type MachineType = 'single' | 'rotating' | 'quad' | 'locker';
 
 export interface MachineSlot {
-  slotIndex: number; // 1-based index: 1 for single, 1..4 for quad, 1..40 for locker
+  slotIndex: number; // 1-based index: 1 for single/rotating, 1..4 for quad, 1..40 for locker
   productName: string;
   quantity: number; // machineStock (현재 기계 내 잔여 수량)
   unitPrice: number; // 사입 단가 (auto-fetched from purchase inventory)
@@ -17,7 +17,7 @@ export interface MachineConfig {
   id: number; // 1 to 20
   name: string;
   active: boolean; // 사용 (true) / 미사용 (false)
-  type: MachineType; // 'single' (1종류형) | 'quad' (4종류형) | 'locker' (관물대 40종)
+  type: MachineType; // 'single' (1종류형) | 'rotating' (회전형(혼합)) | 'quad' (4종류형) | 'locker' (관물대 40종)
   slots: MachineSlot[];
   memo?: string;
 }

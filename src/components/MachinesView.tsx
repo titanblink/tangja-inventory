@@ -239,7 +239,7 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
             기계관리
           </h1>
           <p className="mt-1 text-xs text-slate-500">
-            사용/미사용 설정, 기계 종류(1종류형 · 4종류형 · 관물대) 및 기계 수량을 관리합니다.
+            사용/미사용 설정, 기계 종류(1종류형 · 회전형(혼합) · 4종류형 · 관물대) 및 기계 수량을 관리합니다.
           </p>
         </div>
 
@@ -512,10 +512,10 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
 
             {/* Machine Type Selector & Locker Search */}
             <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-slate-800">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs font-medium text-slate-400">기계 종류:</span>
-                <div className="inline-flex items-center gap-1 p-1 bg-slate-950 border border-slate-800 rounded-lg">
-                  {(['single', 'quad', 'locker'] as MachineType[]).map((t) => (
+                <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-950 border border-slate-800 rounded-lg">
+                  {(['single', 'rotating', 'quad', 'locker'] as MachineType[]).map((t) => (
                     <button
                       key={t}
                       type="button"

@@ -184,12 +184,13 @@ export default function App() {
         if (!cancelled) {
           if (cached) {
             try {
-              setState(normalizeAppState(JSON.parse(cached) as AppState, preferredId));
+              const normalized = normalizeAppState(JSON.parse(cached) as AppState, preferredId);
+              setState(normalized);
             } catch {
-              setState(normalizeAppState(createInitialSeedState(), preferredId));
+              setState(normalizeAppState(createEmptyState(), preferredId));
             }
           } else {
-            setState(normalizeAppState(createInitialSeedState(), preferredId));
+            setState(normalizeAppState(createEmptyState(), preferredId));
           }
         }
       } finally {
@@ -215,7 +216,7 @@ export default function App() {
     let active = true;
 
     async function connectCloud() {
-      const seedFallback = stateRef.current ?? createInitialSeedState();
+      const seedFallback = stateRef.current ?? createEmptyState();
       await ensureStoreInFirestore(user!.uid, seedFallback);
       if (!active) return;
 

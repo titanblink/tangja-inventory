@@ -14,18 +14,21 @@ import type {
 
 export const MACHINE_TYPE_LABELS: Record<MachineType, string> = {
   single: '1종류형',
+  rotating: '회전형(혼합)',
   quad: '4종류형',
   locker: '관물대 (40종)',
 };
 
 export const MACHINE_TYPE_SHORT: Record<MachineType, string> = {
   single: '1종',
+  rotating: '회전',
   quad: '4종',
   locker: '관물대',
 };
 
 export const MACHINE_SLOT_CAPACITY: Record<MachineType, number> = {
   single: 1,
+  rotating: 1,
   quad: 4,
   locker: 40,
 };
@@ -245,6 +248,42 @@ export function normalizeAppState(raw: AppState, preferredStoreId?: string): App
     machines: active.machines,
     purchases: active.purchases ?? [],
     dailyRecords: active.dailyRecords,
+  };
+}
+
+export function zeroOutAppStateRecords(raw: AppState, preferredStoreId?: string): AppState {
+  const normalized = normalizeAppState(raw, preferredStoreId);
+  const zeroedStores: StoreBranch[] = getAllStores(normalized).map((branch) => ({
+    ...branch,
+    machines: branch.machines.map((m) => ({
+      ...m,
+      slots: m.slots.map((s) => ({
+        slotIndex: s.slotIndex,
+        productName: '',
+        quantity: 0,
+        unitPrice: 0,
+        parLevel: s.parLevel,
+        salePrice: 0,
+        totalPicked: 0,
+        todayPicked: 0,
+        pickedDate: '',
+        pickedHistory: {},
+      })),
+    })),
+    purchases: [],
+    dailyRecords: {},
+  }));
+
+  const active =
+    zeroedStores.find((s) => s.id === normalized.activeStoreId) ?? zeroedStores[0];
+
+  return {
+    storeName: active.name,
+    activeStoreId: active.id,
+    stores: zeroedStores,
+    machines: active.machines,
+    purchases: [],
+    dailyRecords: {},
   };
 }
 

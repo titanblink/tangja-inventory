@@ -3,7 +3,7 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createInitialSeedState } from './src/data/seedData.ts';
+import { createEmptyState } from './src/data/seedData.ts';
 import type { AppState } from './src/types.ts';
 import { scanInvoiceOnServer } from './server/geminiClient.ts';
 
@@ -36,7 +36,7 @@ function ensureDataFile(): AppState {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
   if (!fs.existsSync(DATA_FILE)) {
-    const initial = createInitialSeedState();
+    const initial = createEmptyState();
     fs.writeFileSync(DATA_FILE, JSON.stringify(initial, null, 2), 'utf-8');
     return initial;
   }
@@ -44,13 +44,13 @@ function ensureDataFile(): AppState {
     const raw = fs.readFileSync(DATA_FILE, 'utf-8');
     const parsed = JSON.parse(raw) as AppState;
     if (!Array.isArray(parsed.machines) || parsed.machines.length < 1) {
-      const fallback = createInitialSeedState();
+      const fallback = createEmptyState();
       fs.writeFileSync(DATA_FILE, JSON.stringify(fallback, null, 2), 'utf-8');
       return fallback;
     }
     return parsed;
   } catch {
-    const fallback = createInitialSeedState();
+    const fallback = createEmptyState();
     fs.writeFileSync(DATA_FILE, JSON.stringify(fallback, null, 2), 'utf-8');
     return fallback;
   }
