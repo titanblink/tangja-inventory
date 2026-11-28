@@ -625,6 +625,79 @@ export default function App() {
     showToast('내역을 삭제하고 보관 재고를 되돌렸습니다.');
   };
 
+  const handleResetDailyRevenueAndSupply = (dateStr: string) => {
+    const storeId = activeStoreIdRef.current;
+    const updatedMachinesMap = new Map<number, MachineConfig>();
+    let updatedRecord: DailyRecord | null = null;
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        const existingRecord = branch.dailyRecords[dateStr];
+        if (!existingRecord) return branch;
+
+        const logs = existingRecord.supplyLogs ?? [];
+        const hasRevenues = Object.values(existingRecord.machineRevenues ?? {}).some(
+          (v) => (Number(v) || 0) !== 0
+        );
+        if (logs.length === 0 && !hasRevenues && Object.keys(existingRecord.machineRevenues ?? {}).length === 0) {
+          return branch;
+        }
+
+        const slotDeltaMap = new Map<string, number>();
+        for (const log of logs) {
+          const isReturnLog = log.type === 'return';
+          const key = `${log.machineId}::${log.slotIndex}::${normalizeProductName(log.productName).toLowerCase()}`;
+          const delta = isReturnLog ? log.quantity : -log.quantity;
+          slotDeltaMap.set(key, (slotDeltaMap.get(key) ?? 0) + delta);
+        }
+
+        const nextMachines = branch.machines.map((m) => {
+          let changed = false;
+          const nextSlots = m.slots.map((s) => {
+            const key = `${m.id}::${s.slotIndex}::${normalizeProductName(s.productName).toLowerCase()}`;
+            const delta = slotDeltaMap.get(key);
+            if (!delta) return s;
+            changed = true;
+            return {
+              ...s,
+              quantity: Math.max(0, (s.quantity || 0) + delta),
+            };
+          });
+          if (!changed) return m;
+          const updatedMachine = { ...m, slots: nextSlots };
+          updatedMachinesMap.set(m.id, updatedMachine);
+          return updatedMachine;
+        });
+
+        updatedRecord = {
+          ...existingRecord,
+          machineRevenues: {},
+          supplyLogs: [],
+        };
+
+        return {
+          ...branch,
+          machines: nextMachines,
+          dailyRecords: {
+            ...branch.dailyRecords,
+            [dateStr]: updatedRecord,
+          },
+        };
+      })
+    );
+
+    if (user) {
+      for (const machine of updatedMachinesMap.values()) {
+        syncMachineDoc(user.uid, machine, storeId);
+      }
+      if (updatedRecord) {
+        syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
+      }
+    }
+
+    showToast(`${dateStr} 공급액과 매출액을 0원으로 초기화했습니다.`);
+  };
+
   const handleUpdateMachine = (
     machineId: number,
     updater: (m: MachineConfig) => MachineConfig
@@ -1748,6 +1821,7 @@ export default function App() {
             onUpdateMachineRevenue={handleUpdateMachineRevenue}
             onAddSupplyLog={handleAddSupplyLog}
             onDeleteSupplyLog={handleDeleteSupplyLog}
+            onResetDayAmounts={handleResetDailyRevenueAndSupply}
             onUpdateDailyNote={handleUpdateDailyNote}
             onOpenInventoryForDate={handleOpenInventoryForDate}
           />

@@ -528,6 +528,90 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt));
   }, [state.purchases, focusedDate]);
 
+  const [supplierSummaryMonth, setSupplierSummaryMonth] = useState<string>(() =>
+    (focusedDate || getTodayStr()).slice(0, 7)
+  );
+
+  useEffect(() => {
+    if (focusedDate && focusedDate.length >= 7) {
+      setSupplierSummaryMonth(focusedDate.slice(0, 7));
+    }
+  }, [focusedDate]);
+
+  const supplierSummaries = useMemo(() => {
+    const UNSPECIFIED = '거래처 미지정';
+    const map = new Map<
+      string,
+      {
+        supplier: string;
+        isUnspecified: boolean;
+        monthCount: number;
+        monthQty: number;
+        monthAmount: number;
+        totalCount: number;
+        totalQty: number;
+        totalAmount: number;
+      }
+    >();
+
+    for (const p of state.purchases) {
+      const cleanSupplier = (p.supplier || '').trim();
+      const isUnspecified = !cleanSupplier;
+      const key = isUnspecified ? UNSPECIFIED : cleanSupplier;
+      const qty = Math.max(0, Number(p.quantity) || 0);
+      const amt = Math.max(0, Number(p.totalAmount) || qty * (Number(p.unitPrice) || 0));
+      const inMonth = Boolean(supplierSummaryMonth) && p.date.startsWith(supplierSummaryMonth);
+
+      const entry = map.get(key) ?? {
+        supplier: key,
+        isUnspecified,
+        monthCount: 0,
+        monthQty: 0,
+        monthAmount: 0,
+        totalCount: 0,
+        totalQty: 0,
+        totalAmount: 0,
+      };
+
+      entry.totalCount += 1;
+      entry.totalQty += qty;
+      entry.totalAmount += amt;
+      if (inMonth) {
+        entry.monthCount += 1;
+        entry.monthQty += qty;
+        entry.monthAmount += amt;
+      }
+
+      map.set(key, entry);
+    }
+
+    const rows = Array.from(map.values()).sort((a, b) => {
+      if (a.isUnspecified !== b.isUnspecified) return a.isUnspecified ? 1 : -1;
+      return a.supplier.localeCompare(b.supplier, 'ko-KR');
+    });
+
+    const grand = rows.reduce(
+      (acc, r) => ({
+        monthCount: acc.monthCount + r.monthCount,
+        monthQty: acc.monthQty + r.monthQty,
+        monthAmount: acc.monthAmount + r.monthAmount,
+        totalCount: acc.totalCount + r.totalCount,
+        totalQty: acc.totalQty + r.totalQty,
+        totalAmount: acc.totalAmount + r.totalAmount,
+      }),
+      {
+        monthCount: 0,
+        monthQty: 0,
+        monthAmount: 0,
+        totalCount: 0,
+        totalQty: 0,
+        totalAmount: 0,
+      }
+    );
+
+    return { rows, grand };
+  }, [state.purchases, supplierSummaryMonth]);
+
   const focusedPurchaseTotal = useMemo(
     () => purchaseHistory.reduce((acc, p) => acc + p.totalAmount, 0),
     [purchaseHistory]
@@ -1396,6 +1480,109 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 ))
               )}
             </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Supplier Monthly & Total Purchase Summary (가나다순) */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">
+              거래처별 총 사입금액 ({supplierSummaries.rows.length}곳 · 가나다순)
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              거래처를 가나다순으로 정렬하여 선택 월의 누적 사입금액과 전체 총 사입금액을 함께 표시합니다.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <label className="text-xs font-medium text-slate-600" htmlFor="supplier-summary-month">
+              누적 월 기준
+            </label>
+            <input
+              id="supplier-summary-month"
+              type="month"
+              value={supplierSummaryMonth}
+              onChange={(e) => setSupplierSummaryMonth(e.target.value)}
+              className="px-2.5 py-1.5 text-xs font-mono-num bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+            />
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+              <tr>
+                <th className="py-2.5 px-4 text-left font-medium">거래처 (가나다순)</th>
+                <th className="py-2.5 px-3 text-right font-medium">월 사입 수량</th>
+                <th className="py-2.5 px-3 text-right font-medium">
+                  누적 월 사입금액 ({supplierSummaryMonth || '전체'})
+                </th>
+                <th className="py-2.5 px-3 text-right font-medium">총 사입 수량</th>
+                <th className="py-2.5 px-4 text-right font-medium">총 사입금액 (전체)</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {supplierSummaries.rows.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="py-8 text-center text-slate-500">
+                    등록된 사입 내역이 없습니다.
+                  </td>
+                </tr>
+              ) : (
+                supplierSummaries.rows.map((row) => (
+                  <tr key={row.supplier} className="hover:bg-slate-50/70">
+                    <td className="py-2.5 px-4 font-medium text-slate-900">
+                      <span className={row.isUnspecified ? 'text-slate-400' : 'text-slate-900'}>
+                        {row.supplier}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono-num text-slate-600">
+                      {formatNumber(row.monthQty)}개
+                      {row.monthCount > 0 && (
+                        <span className="ml-1 text-[11px] text-slate-400">
+                          ({row.monthCount}건)
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono-num font-semibold text-blue-700">
+                      {formatKRW(row.monthAmount)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono-num text-slate-600">
+                      {formatNumber(row.totalQty)}개
+                      <span className="ml-1 text-[11px] text-slate-400">
+                        ({row.totalCount}건)
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono-num font-bold text-rose-700">
+                      {formatKRW(row.totalAmount)}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+            {supplierSummaries.rows.length > 0 && (
+              <tfoot className="bg-slate-50 border-t border-slate-200 text-xs font-semibold">
+                <tr>
+                  <td className="py-3 px-4 text-slate-700">
+                    합계 ({supplierSummaries.rows.length}곳)
+                  </td>
+                  <td className="py-3 px-3 text-right font-mono-num text-slate-700">
+                    {formatNumber(supplierSummaries.grand.monthQty)}개
+                  </td>
+                  <td className="py-3 px-3 text-right font-mono-num text-blue-700">
+                    {formatKRW(supplierSummaries.grand.monthAmount)}
+                  </td>
+                  <td className="py-3 px-3 text-right font-mono-num text-slate-700">
+                    {formatNumber(supplierSummaries.grand.totalQty)}개
+                  </td>
+                  <td className="py-3 px-4 text-right font-mono-num text-rose-700">
+                    {formatKRW(supplierSummaries.grand.totalAmount)}
+                  </td>
+                </tr>
+              </tfoot>
+            )}
           </table>
         </div>
       </section>

@@ -6,6 +6,8 @@ import {
   Plus,
   Trash2,
   ArrowUpRight,
+  RotateCcw,
+  AlertTriangle,
 } from 'lucide-react';
 import type { AppState, SupplyLogItem } from '../types';
 import {
@@ -29,6 +31,7 @@ interface DailyDetailViewProps {
   onUpdateMachineRevenue: (dateStr: string, machineId: number, amount: number) => void;
   onAddSupplyLog: (dateStr: string, item: Omit<SupplyLogItem, 'id'>) => void;
   onDeleteSupplyLog: (dateStr: string, logId: string) => void;
+  onResetDayAmounts: (dateStr: string) => void;
   onUpdateDailyNote: (dateStr: string, note: string) => void;
   onOpenInventoryForDate: (dateStr: string) => void;
 }
@@ -41,10 +44,12 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
   onUpdateMachineRevenue,
   onAddSupplyLog,
   onDeleteSupplyLog,
+  onResetDayAmounts,
   onUpdateDailyNote,
   onOpenInventoryForDate,
 }) => {
   const [showInactive, setShowInactive] = useState(false);
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 
   const activeMachines = useMemo(
     () => state.machines.filter((m) => (showInactive ? true : m.active)),
@@ -280,15 +285,27 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
               </p>
             </div>
 
-            <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={showInactive}
-                onChange={(e) => setShowInactive(e.target.checked)}
-                className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
-              />
-              <span>미사용 기계 포함</span>
-            </label>
+            <div className="flex items-center gap-3">
+              <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={showInactive}
+                  onChange={(e) => setShowInactive(e.target.checked)}
+                  className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                />
+                <span>미사용 기계 포함</span>
+              </label>
+
+              <button
+                type="button"
+                onClick={() => setConfirmResetOpen(true)}
+                aria-label="공급액 매출액 초기화"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 hover:bg-rose-100 rounded-lg transition-colors cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>리셋</span>
+              </button>
+            </div>
           </div>
 
           <div className="overflow-x-auto">
@@ -653,6 +670,68 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
           </section>
         </div>
       </div>
+
+      {/* Reset Confirmation Modal */}
+      {confirmResetOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reset-day-modal-title"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl shadow-xl max-w-md w-full p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-lg bg-rose-50 border border-rose-200 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-4 h-4 text-rose-600" />
+              </div>
+              <div className="space-y-1">
+                <h3 id="reset-day-modal-title" className="text-sm font-bold text-slate-900">
+                  공급액 · 매출액 초기화 확인
+                </h3>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  <strong>{dateStr}</strong> 날짜의 모든 기계 공급액과 매출액을{' '}
+                  <strong>0원</strong>으로 초기화하시겠습니까? 오늘 공급된 제품 내역도 함께 정리됩니다.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs">
+              <div>
+                <span className="text-slate-500 block">현재 공급액</span>
+                <strong className="font-mono-num text-amber-700">
+                  {formatKRW(summary.supplyAmount)}
+                </strong>
+              </div>
+              <div>
+                <span className="text-slate-500 block">현재 매출액</span>
+                <strong className="font-mono-num text-slate-900">
+                  {formatKRW(summary.revenue)}
+                </strong>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setConfirmResetOpen(false)}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+              >
+                이전단계
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onResetDayAmounts(dateStr);
+                  setConfirmResetOpen(false);
+                }}
+                className="px-3.5 py-2 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg transition-colors cursor-pointer"
+              >
+                초기화 실행
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
