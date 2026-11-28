@@ -1,12 +1,10 @@
 {
-  "projectId": "secret-bucksaw-475911-c8",
-  "appId": "1:739681316973:web:0de3c2b4cd63b75d568f64",
-  "apiKey": "AIzaSyCpLBj2GjkoO5Vcuh6uRKXsAxeLc03zVh8",
-  "authDomain": "secret-bucksaw-475911-c8.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-5c74ddaf-5cc7-455d-82c4-0dfeeb105835",
-  "storageBucket": "secret-bucksaw-475911-c8.firebasestorage.app",
-  "messagingSenderId": "739681316973",
-  "measurementId": "",
-  "oAuthClientId": "739681316973-ipo364odf7311v8sn26ufrhaviv51qnp.apps.googleusercontent.com",
-  "recaptchaSiteKey": ""
+  "projectId": "tangja-inventory",
+  "appId": "1:88430971106:web:0c59c50648f87175dc36bb",
+  "apiKey": "AIzaSyCxNt7xE_KKDc719sVtCB3H0W8vULOIsxs",
+  "authDomain": "tangja-inventory.firebaseapp.com",
+  "firestoreDatabaseId": "(default)",
+  "storageBucket": "tangja-inventory.firebasestorage.app",
+  "messagingSenderId": "88430971106",
+  "measurementId": "G-GFVBCC7CKW"
 }
