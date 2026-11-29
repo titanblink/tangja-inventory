@@ -10,7 +10,7 @@ import type {
   ProductInventorySummary,
   ReplenishmentAlert,
   StoreBranch,
-} from '../types';
+} from '../types.ts';
 
 export const MACHINE_TYPE_LABELS: Record<MachineType, string> = {
   single: '1종류형',

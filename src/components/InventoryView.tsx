@@ -85,6 +85,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [previewUrl, setPreviewUrl] = useState<string>('');
   const [imageMime, setImageMime] = useState<string>('image/jpeg');
   const [isScanning, setIsScanning] = useState<boolean>(false);
+  const [scanElapsedSec, setScanElapsedSec] = useState<number>(0);
   const [scanError, setScanError] = useState<string>('');
   const [scannedSupplier, setScannedSupplier] = useState<string>('');
   const [scannedDate, setScannedDate] = useState<string>(focusedDate || getTodayStr());
@@ -155,20 +156,20 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       if (typeof reader.result !== 'string') return;
       const rawDataUrl = reader.result;
 
-      // Downscale oversized camera photos via canvas for fast, reliable upload
+      // Downscale oversized camera photos while preserving crisp Korean OCR legibility
       const img = new Image();
       img.onload = () => {
         try {
-          const maxDim = 1800;
+          const maxDim = 2048;
           const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
-          if (scale < 1 || rawDataUrl.length > 2_500_000) {
+          if (scale < 1 || rawDataUrl.length > 1_200_000) {
             const canvas = document.createElement('canvas');
             canvas.width = Math.max(1, Math.round((img.width || 1280) * scale));
             canvas.height = Math.max(1, Math.round((img.height || 720) * scale));
             const ctx = canvas.getContext('2d');
             if (ctx) {
               ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-              const compressed = canvas.toDataURL('image/jpeg', 0.88);
+              const compressed = canvas.toDataURL('image/jpeg', 0.9);
               setPreviewUrl(compressed);
               setImageMime('image/jpeg');
               return;
@@ -219,9 +220,12 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const captureFromWebcam = () => {
     if (!videoRef.current) return;
     const video = videoRef.current;
+    const rawW = video.videoWidth || 1920;
+    const rawH = video.videoHeight || 1080;
+    const scale = Math.min(1, 2048 / Math.max(rawW, rawH));
     const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth || 1280;
-    canvas.height = video.videoHeight || 720;
+    canvas.width = Math.max(1, Math.round(rawW * scale));
+    canvas.height = Math.max(1, Math.round(rawH * scale));
     const ctx = canvas.getContext('2d');
     if (ctx) {
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
@@ -251,6 +255,18 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     };
   }, []);
 
+  useEffect(() => {
+    if (!isScanning) {
+      setScanElapsedSec(0);
+      return;
+    }
+    setScanElapsedSec(0);
+    const id = window.setInterval(() => {
+      setScanElapsedSec((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isScanning]);
+
   const analyzeInvoiceWithAI = async () => {
     if (!previewUrl) return;
     setIsScanning(true);
@@ -261,6 +277,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setScannedSearch('');
 
     const fallbackDate = sanitizeIsoDate(focusedDate, getTodayStr());
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 55000);
 
     try {
       let res: Response;
@@ -268,6 +286,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         res = await fetch('/api/scan-invoice', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({
             imageBase64: previewUrl,
             mimeType: imageMime || 'image/jpeg',
@@ -275,8 +294,15 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           }),
         });
       } catch (networkErr) {
+        if (networkErr instanceof DOMException && networkErr.name === 'AbortError') {
+          throw new Error(
+            '요청 시간 초과(55초): 명세서 분석 응답이 지연되고 있습니다. 이미지를 다시 선택하거나 재시도해 주세요.'
+          );
+        }
         const msg = networkErr instanceof Error ? networkErr.message : '네트워크 연결 실패';
         throw new Error(`서버 요청 단계 오류: 명세서 분석 API에 연결하지 못했습니다. (${msg})`);
+      } finally {
+        window.clearTimeout(timeoutId);
       }
 
       const rawResponseText = await res.text();
@@ -878,7 +904,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                           className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
                         >
                           <Sparkles className="w-3.5 h-3.5" />
-                          <span>{isScanning ? '명세서 분석 중...' : '명세서 AI 분석 실행'}</span>
+                          <span>
+                            {isScanning
+                              ? `명세서 분석 중... (${scanElapsedSec}초)`
+                              : '명세서 AI 분석 실행'}
+                          </span>
                         </button>
                       </div>
                     </div>
@@ -969,6 +999,9 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
                 {isScanning ? (
                   <div className="p-6 space-y-3">
+                    <p className="text-xs font-medium text-blue-700">
+                      명세서 품목·수량·단가를 빠르게 인식하고 있습니다... ({scanElapsedSec}초 경과)
+                    </p>
                     <div className="h-4 bg-slate-100 rounded animate-pulse w-1/3" />
                     <div className="h-8 bg-slate-100 rounded animate-pulse w-full" />
                     <div className="h-8 bg-slate-100 rounded animate-pulse w-full" />

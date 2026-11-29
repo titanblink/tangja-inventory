@@ -65,7 +65,11 @@ function saveDataFile(state: AppState) {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '15mb' }));
+  app.use(express.json({ limit: '25mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
 
   app.get('/api/state', (_req, res) => {
     try {
@@ -118,6 +122,31 @@ async function startServer() {
       res.status(500).json({ error: message });
     }
   });
+
+  app.all('/api/{*splat}', (req, res) => {
+    res.status(404).json({ error: `존재하지 않는 API 경로입니다: ${req.method} ${req.path}` });
+  });
+
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (req.path.startsWith('/api/')) {
+        const status =
+          typeof (err as { status?: unknown })?.status === 'number'
+            ? ((err as { status: number }).status)
+            : 500;
+        const message =
+          err instanceof Error ? err.message : '서버 요청 처리 중 오류가 발생했습니다.';
+        res.status(status).json({ error: message });
+        return;
+      }
+      next(err);
+    }
+  );
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');

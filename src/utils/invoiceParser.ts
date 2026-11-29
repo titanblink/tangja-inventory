@@ -1,4 +1,4 @@
-import type { ScannedInvoiceItem } from '../types';
+import type { ScannedInvoiceItem } from '../types.ts';
 
 const EXACT_EXCLUDED_LABELS = new Set([
   '합계',
@@ -41,6 +41,17 @@ export function sanitizeIsoDate(rawDate: unknown, fallbackDate: string): string 
     const trimmed = rawDate.trim();
     if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
       return trimmed;
+    }
+    const normalizedMatch = trimmed.match(/(\d{4})[./년\-\s]+(\d{1,2})[./월\-\s]+(\d{1,2})/);
+    if (normalizedMatch) {
+      const y = normalizedMatch[1];
+      const m = normalizedMatch[2].padStart(2, '0');
+      const d = normalizedMatch[3].padStart(2, '0');
+      const mNum = Number(m);
+      const dNum = Number(d);
+      if (mNum >= 1 && mNum <= 12 && dNum >= 1 && dNum <= 31) {
+        return `${y}-${m}-${d}`;
+      }
     }
   }
   if (/^\d{4}-\d{2}-\d{2}$/.test(fallbackDate)) {
@@ -132,7 +143,33 @@ function stripMarkdownFences(rawText: string): string {
     .trim();
 }
 
-export function parseInvoiceAiResponse(rawText: string): ScannedInvoiceItem[] {
+function sanitizeSupplierName(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const clean = raw.trim().replace(/\s+/g, ' ');
+  if (!clean) return '';
+  const lowered = clean.toLowerCase();
+  if (
+    lowered === 'null' ||
+    lowered === 'undefined' ||
+    clean === '없음' ||
+    clean === '미상' ||
+    clean === '거래처명 없음'
+  ) {
+    return '';
+  }
+  return clean;
+}
+
+export interface ParsedInvoicePayload {
+  supplier: string;
+  date: string;
+  items: ScannedInvoiceItem[];
+}
+
+export function parseInvoicePayload(
+  rawText: string,
+  defaultDate = ''
+): ParsedInvoicePayload {
   if (typeof rawText !== 'string' || !rawText.trim()) {
     throw new Error('AI 응답 수신 단계 오류: 모델에서 비어 있는 응답을 반환했습니다.');
   }
@@ -140,40 +177,65 @@ export function parseInvoiceAiResponse(rawText: string): ScannedInvoiceItem[] {
   const cleaned = stripMarkdownFences(rawText);
   let parsedData: unknown = null;
 
-  const firstBracket = cleaned.indexOf('[');
-  const lastBracket = cleaned.lastIndexOf(']');
+  // 1. Try direct JSON.parse first (prevents '[' inside supplier/product strings from breaking slice)
+  try {
+    parsedData = JSON.parse(cleaned);
+  } catch {
+    // 2. Try slicing outermost JSON object { ... }
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      try {
+        parsedData = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+      } catch {
+        // Fall through to array slice
+      }
+    }
 
-  if (firstBracket !== -1 && lastBracket > firstBracket) {
-    const arraySlice = cleaned.slice(firstBracket, lastBracket + 1);
-    try {
-      parsedData = JSON.parse(arraySlice);
-    } catch {
-      // Fall back to full cleaned string below (e.g. object wrapper containing brackets)
+    // 3. Try slicing outermost JSON array [ ... ]
+    if (parsedData === null) {
+      const firstBracket = cleaned.indexOf('[');
+      const lastBracket = cleaned.lastIndexOf(']');
+      if (firstBracket !== -1 && lastBracket > firstBracket) {
+        try {
+          parsedData = JSON.parse(cleaned.slice(firstBracket, lastBracket + 1));
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : '알 수 없는 JSON 형식 오류';
+          throw new Error(
+            `JSON 파싱 단계 오류: AI 응답에서 상품 목록 JSON을 해석하지 못했습니다. (${detail})`
+          );
+        }
+      } else {
+        throw new Error(
+          'JSON 파싱 단계 오류: AI 응답에서 유효한 JSON 객체 또는 배열을 찾지 못했습니다.'
+        );
+      }
     }
   }
 
-  if (parsedData === null) {
-    try {
-      parsedData = JSON.parse(cleaned);
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : '알 수 없는 JSON 형식 오류';
-      throw new Error(
-        `JSON 파싱 단계 오류: AI 응답에서 상품 배열([ ... ])을 해석하지 못했습니다. (${detail})`
-      );
-    }
-  }
-
+  let supplier = '';
+  let rawDate: unknown = '';
   let rows: unknown[] | null = null;
+
   if (Array.isArray(parsedData)) {
     rows = parsedData;
   } else if (parsedData && typeof parsedData === 'object') {
     const obj = parsedData as Record<string, unknown>;
+    supplier = sanitizeSupplierName(
+      obj.supplier ?? obj.vendor ?? obj.company ?? obj.storeName ?? obj.거래처 ?? obj.상호
+    );
+    rawDate = obj.date ?? obj.issueDate ?? obj.transactionDate ?? obj.작성일자 ?? obj.거래일자;
+
     if (Array.isArray(obj.items)) {
       rows = obj.items;
+    } else if (Array.isArray(obj.products)) {
+      rows = obj.products;
     } else if (Array.isArray(obj.rows)) {
       rows = obj.rows;
     } else if (Array.isArray(obj.data)) {
       rows = obj.data;
+    } else if (Array.isArray(obj.list)) {
+      rows = obj.list;
     }
   }
 
@@ -190,7 +252,16 @@ export function parseInvoiceAiResponse(rawText: string): ScannedInvoiceItem[] {
     if (!row || typeof row !== 'object') continue;
     const record = row as Record<string, unknown>;
 
-    const rawName = record.productName ?? record.name ?? record.itemName ?? '';
+    const rawName =
+      record.productName ??
+      record.name ??
+      record.itemName ??
+      record.product ??
+      record.item ??
+      record.품명 ??
+      record.상품명 ??
+      record.제품명 ??
+      '';
     const productName =
       typeof rawName === 'string'
         ? rawName.trim().replace(/\s+/g, ' ')
@@ -200,18 +271,27 @@ export function parseInvoiceAiResponse(rawText: string): ScannedInvoiceItem[] {
       continue;
     }
 
-    const parsedQty = normalizeNumericField(record.quantity ?? record.qty ?? record.count);
+    const parsedQty = normalizeNumericField(
+      record.quantity ?? record.qty ?? record.count ?? record.수량
+    );
     const quantity = parsedQty !== null ? Math.max(0, Math.round(parsedQty)) : 0;
 
-    const parsedUnit = normalizeNumericField(record.unitPrice ?? record.price);
+    const parsedUnit = normalizeNumericField(
+      record.unitPrice ?? record.price ?? record.단가
+    );
     let unitPrice: number | null =
-      parsedUnit !== null ? Math.max(0, Math.round(parsedUnit)) : null;
+      parsedUnit !== null && parsedUnit > 0 ? Math.round(parsedUnit) : null;
 
     const parsedTotal = normalizeNumericField(
-      record.totalPrice ?? record.totalAmount ?? record.amount
+      record.totalPrice ??
+        record.totalAmount ??
+        record.amount ??
+        record.금액 ??
+        record.공급가액 ??
+        record.합계금액
     );
     let totalPrice: number | null =
-      parsedTotal !== null ? Math.max(0, Math.round(parsedTotal)) : null;
+      parsedTotal !== null && parsedTotal > 0 ? Math.round(parsedTotal) : null;
 
     if (unitPrice === null && totalPrice !== null && quantity > 0) {
       unitPrice = Math.round(totalPrice / quantity);
@@ -227,5 +307,13 @@ export function parseInvoiceAiResponse(rawText: string): ScannedInvoiceItem[] {
     });
   }
 
-  return sanitized;
+  return {
+    supplier,
+    date: sanitizeIsoDate(rawDate, defaultDate),
+    items: sanitized,
+  };
+}
+
+export function parseInvoiceAiResponse(rawText: string): ScannedInvoiceItem[] {
+  return parseInvoicePayload(rawText).items;
 }

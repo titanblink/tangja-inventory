@@ -1,5 +1,5 @@
-import type { AppState, MachineConfig, MachineType } from '../types';
-import { resizeMachineSlots } from '../utils/calculations';
+import type { AppState, MachineConfig, MachineType } from '../types.ts';
+import { resizeMachineSlots } from '../utils/calculations.ts';
 
 export function createDefaultMachines(count = 20): MachineConfig[] {
   return Array.from({ length: count }, (_, idx) => {
