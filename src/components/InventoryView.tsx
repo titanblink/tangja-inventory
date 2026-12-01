@@ -169,7 +169,10 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             const ctx = canvas.getContext('2d');
             if (ctx) {
               ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-              const compressed = canvas.toDataURL('image/jpeg', 0.85);
+              let compressed = canvas.toDataURL('image/jpeg', 0.85);
+              if (compressed.length > 3_200_000) {
+                compressed = canvas.toDataURL('image/jpeg', 0.72);
+              }
               setPreviewUrl(compressed);
               setImageMime('image/jpeg');
               return;

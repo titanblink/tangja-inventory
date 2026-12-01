@@ -6,10 +6,10 @@ let cachedClient: GoogleGenAI | null = null;
 let cachedApiKey = '';
 
 function getServerGeminiClient(): GoogleGenAI {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const apiKey = (process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY || '').trim();
   if (!apiKey) {
     throw new Error(
-      'GEMINI_API_KEY 환경변수가 설정되지 않았습니다. Settings > Secrets 패널에서 Gemini API 키를 확인해 주세요.'
+      'GEMINI_API_KEY 환경변수가 설정되지 않았습니다. Vercel 프로젝트의 Environment Variables 또는 Settings > Secrets 패널에서 GEMINI_API_KEY를 설정해 주세요.'
     );
   }
   if (!cachedClient || cachedApiKey !== apiKey) {
