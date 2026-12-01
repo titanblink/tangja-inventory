@@ -160,16 +160,16 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       const img = new Image();
       img.onload = () => {
         try {
-          const maxDim = 2048;
+          const maxDim = 1600;
           const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
-          if (scale < 1 || rawDataUrl.length > 1_200_000) {
+          if (scale < 1 || rawDataUrl.length > 700_000) {
             const canvas = document.createElement('canvas');
             canvas.width = Math.max(1, Math.round((img.width || 1280) * scale));
             canvas.height = Math.max(1, Math.round((img.height || 720) * scale));
             const ctx = canvas.getContext('2d');
             if (ctx) {
               ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-              const compressed = canvas.toDataURL('image/jpeg', 0.9);
+              const compressed = canvas.toDataURL('image/jpeg', 0.85);
               setPreviewUrl(compressed);
               setImageMime('image/jpeg');
               return;
@@ -220,16 +220,16 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const captureFromWebcam = () => {
     if (!videoRef.current) return;
     const video = videoRef.current;
-    const rawW = video.videoWidth || 1920;
-    const rawH = video.videoHeight || 1080;
-    const scale = Math.min(1, 2048 / Math.max(rawW, rawH));
+    const rawW = video.videoWidth || 1600;
+    const rawH = video.videoHeight || 1200;
+    const scale = Math.min(1, 1600 / Math.max(rawW, rawH));
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(rawW * scale));
     canvas.height = Math.max(1, Math.round(rawH * scale));
     const ctx = canvas.getContext('2d');
     if (ctx) {
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
       setPreviewUrl(dataUrl);
       setImageMime('image/jpeg');
       setHasScanned(false);
@@ -278,7 +278,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
     const fallbackDate = sanitizeIsoDate(focusedDate, getTodayStr());
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 55000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 60000);
 
     try {
       let res: Response;
@@ -296,7 +296,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       } catch (networkErr) {
         if (networkErr instanceof DOMException && networkErr.name === 'AbortError') {
           throw new Error(
-            '요청 시간 초과(55초): 명세서 분석 응답이 지연되고 있습니다. 이미지를 다시 선택하거나 재시도해 주세요.'
+            '요청 시간 초과(60초): 명세서 분석 응답이 지연되고 있습니다. 이미지를 다시 선택하거나 재시도해 주세요.'
           );
         }
         const msg = networkErr instanceof Error ? networkErr.message : '네트워크 연결 실패';
