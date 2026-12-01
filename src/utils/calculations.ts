@@ -357,15 +357,30 @@ export function computeDaySummary(date: string, state: AppState): DaySummary {
   let revenue = 0;
   let supplyAmount = 0;
   let supplyCount = 0;
+  let initialAmount = 0;
+  let initialCount = 0;
 
   if (record) {
     for (const val of Object.values(record.machineRevenues)) {
       revenue += Number(val) || 0;
     }
     for (const log of record.supplyLogs) {
-      const sign = log.type === 'return' ? -1 : 1;
-      supplyAmount += sign * (Number(log.totalAmount) || 0);
-      supplyCount += sign * (Number(log.quantity) || 0);
+      if (log.type === 'dispense') continue;
+      if (log.type === 'initial') {
+        initialAmount += Number(log.totalAmount) || 0;
+        initialCount += Number(log.quantity) || 0;
+      } else {
+        const sign = log.type === 'return' ? -1 : 1;
+        supplyAmount += sign * (Number(log.totalAmount) || 0);
+        supplyCount += sign * (Number(log.quantity) || 0);
+      }
+    }
+  }
+
+  let dispenseCount = 0;
+  for (const m of state.machines) {
+    for (const slot of m.slots) {
+      dispenseCount += getSlotLiveMetrics(slot, date).todayPicked;
     }
   }
 
@@ -377,7 +392,12 @@ export function computeDaySummary(date: string, state: AppState): DaySummary {
   }
 
   const profit = revenue - supplyAmount;
-  const hasData = revenue !== 0 || supplyAmount !== 0 || purchaseAmount !== 0;
+  const hasData =
+    revenue !== 0 ||
+    supplyAmount !== 0 ||
+    initialAmount !== 0 ||
+    dispenseCount !== 0 ||
+    purchaseAmount !== 0;
 
   return {
     date,
@@ -386,6 +406,9 @@ export function computeDaySummary(date: string, state: AppState): DaySummary {
     profit,
     purchaseAmount,
     supplyCount,
+    initialAmount,
+    initialCount,
+    dispenseCount,
     hasData,
   };
 }
@@ -397,6 +420,7 @@ export function computeMonthSummary(yearMonth: string, state: AppState) {
 
   let totalRevenue = 0;
   let totalSupply = 0;
+  let totalInitial = 0;
   let totalProfit = 0;
   let totalPurchase = 0;
   let activeDays = 0;
@@ -408,23 +432,62 @@ export function computeMonthSummary(yearMonth: string, state: AppState) {
     daySummaries[dateStr] = summary;
     totalRevenue += summary.revenue;
     totalSupply += summary.supplyAmount;
+    totalInitial += summary.initialAmount;
     totalProfit += summary.profit;
     totalPurchase += summary.purchaseAmount;
     if (summary.hasData) activeDays += 1;
   }
 
   const marginPct = totalRevenue > 0 ? (totalProfit / totalRevenue) * 100 : 0;
+  const cashflowProfit = totalRevenue - totalPurchase;
 
   return {
     yearMonth,
     daysInMonth,
     totalRevenue,
     totalSupply,
+    totalInitial,
     totalProfit,
     totalPurchase,
+    cashflowProfit,
     marginPct,
     activeDays,
     daySummaries,
+  };
+}
+
+export function computeAllTimeCashflow(state: AppState) {
+  let totalRevenue = 0;
+  let totalReplenishCost = 0;
+  let totalInitialAmount = 0;
+
+  for (const rec of Object.values(state.dailyRecords)) {
+    for (const val of Object.values(rec.machineRevenues || {})) {
+      totalRevenue += Number(val) || 0;
+    }
+    for (const log of rec.supplyLogs || []) {
+      if (log.type === 'dispense') continue;
+      if (log.type === 'initial') {
+        totalInitialAmount += Number(log.totalAmount) || 0;
+      } else {
+        const sign = log.type === 'return' ? -1 : 1;
+        totalReplenishCost += sign * (Number(log.totalAmount) || 0);
+      }
+    }
+  }
+
+  let totalPurchase = 0;
+  for (const p of state.purchases) {
+    totalPurchase += Number(p.totalAmount) || 0;
+  }
+
+  return {
+    totalRevenue,
+    totalReplenishCost,
+    totalInitialAmount,
+    totalOperatingProfit: totalRevenue - totalReplenishCost,
+    totalPurchase,
+    cashflowProfit: totalRevenue - totalPurchase,
   };
 }
 
@@ -498,7 +561,7 @@ export function computeInventorySummaries(state: AppState): {
   // 2. Daily supply/return logs for the ACTIVE store only
   for (const rec of Object.values(state.dailyRecords)) {
     for (const log of rec.supplyLogs) {
-      if (!log.productName.trim()) continue;
+      if (!log.productName.trim() || log.type === 'dispense') continue;
       const acc = ensure(log.productName);
       const sign = log.type === 'return' ? -1 : 1;
       acc.totalSuppliedQty += sign * (Number(log.quantity) || 0);
@@ -602,7 +665,7 @@ export function computeMachineAnalytics(
     for (const rec of monthRecords) {
       monthRevenue += Number(rec.machineRevenues[machine.id]) || 0;
       for (const log of rec.supplyLogs) {
-        if (log.machineId === machine.id) {
+        if (log.machineId === machine.id && log.type !== 'initial' && log.type !== 'dispense') {
           const sign = log.type === 'return' ? -1 : 1;
           monthSupplyAmount += sign * (Number(log.totalAmount) || 0);
           monthSupplyQty += sign * (Number(log.quantity) || 0);
@@ -659,7 +722,7 @@ export function computeMachineProfitability(
       let dayCost = 0;
       let dayQty = 0;
       for (const log of rec.supplyLogs) {
-        if (log.machineId === machine.id) {
+        if (log.machineId === machine.id && log.type !== 'initial' && log.type !== 'dispense') {
           const sign = log.type === 'return' ? -1 : 1;
           dayCost += sign * (Number(log.totalAmount) || 0);
           dayQty += sign * (Number(log.quantity) || 0);
@@ -751,14 +814,32 @@ export function computeReplenishmentAlerts(state: AppState): ReplenishmentAlert[
 export function exportMonthlyCSV(yearMonth: string, state: AppState) {
   const { daySummaries } = computeMonthSummary(yearMonth, state);
   const rows = [
-    ['날짜', '매출액(원)', '공급액(원)', '수익금(원)', '사입액(원)', '공급수량(개)'].join(','),
+    [
+      '날짜',
+      '매출액(원)',
+      '당일 원가(보충)(원)',
+      '수익금(원)',
+      '사입액(원)',
+      '보충수량(개)',
+      '배출수량(개)',
+      '초기세팅(원)',
+    ].join(','),
   ];
 
   const dates = Object.keys(daySummaries).sort();
   for (const date of dates) {
     const s = daySummaries[date];
     rows.push(
-      [s.date, s.revenue, s.supplyAmount, s.profit, s.purchaseAmount, s.supplyCount].join(',')
+      [
+        s.date,
+        s.revenue,
+        s.supplyAmount,
+        s.profit,
+        s.purchaseAmount,
+        s.supplyCount,
+        s.dispenseCount,
+        s.initialAmount,
+      ].join(',')
     );
   }
 

@@ -104,7 +104,14 @@ function sanitizeDailyLedgerPayload(uid: string, record: DailyRecord) {
     quantity: Math.max(0, Math.round(Number(log.quantity) || 0)),
     unitPrice: Math.max(0, Math.round(Number(log.unitPrice) || 0)),
     totalAmount: Math.max(0, Math.round(Number(log.totalAmount) || 0)),
-    type: log.type === 'return' ? 'return' : 'supply',
+    type:
+      log.type === 'return'
+        ? 'return'
+        : log.type === 'initial'
+          ? 'initial'
+          : log.type === 'dispense'
+            ? 'dispense'
+            : 'supply',
     memo: (log.memo || '').trim().slice(0, 200),
   }));
 

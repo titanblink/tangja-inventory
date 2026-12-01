@@ -901,21 +901,23 @@ export const MachineQuadPanel: React.FC<MachineQuadPanelProps> = ({
         <div className="lg:col-span-7 bg-slate-950/70 border border-slate-800 rounded-xl p-4 space-y-2.5">
           <div className="flex items-center justify-between">
             <h3 className="text-xs font-semibold text-slate-200">
-              {machine.id}번 기계 금일 공급 · 제품교환 이력 ({todayMachineLogs.length}건)
+              {machine.id}번 기계 금일 투입 · 제품교환 이력 ({todayMachineLogs.length}건)
             </h3>
             <span className="text-[11px] font-mono-num text-amber-400">
-              순공급 {formatKRW(todayMachineSupplyAmount)}
+              보충 원가 {formatKRW(todayMachineSupplyAmount)}
             </span>
           </div>
 
           {todayMachineLogs.length === 0 ? (
             <p className="text-[11px] text-slate-500 py-2">
-              {activeDate} 날짜에 기록된 공급 또는 제품교환/회수 이력이 없습니다.
+              {activeDate} 날짜에 기록된 투입 또는 제품교환/회수 이력이 없습니다.
             </p>
           ) : (
             <div className="max-h-40 overflow-y-auto clean-scroll divide-y divide-slate-800/80 text-xs">
               {todayMachineLogs.map((log) => {
                 const isReturn = log.type === 'return';
+                const isInitial = log.type === 'initial';
+                const isDispense = log.type === 'dispense';
                 return (
                   <div
                     key={log.id}
@@ -930,10 +932,20 @@ export const MachineQuadPanel: React.FC<MachineQuadPanelProps> = ({
                           className={`px-1.5 py-0.5 text-[10px] font-semibold rounded ${
                             isReturn
                               ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/60'
-                              : 'bg-blue-950 text-blue-300 border border-blue-700/60'
+                              : isInitial
+                                ? 'bg-blue-950 text-blue-300 border border-blue-700/60'
+                                : isDispense
+                                  ? 'bg-rose-950 text-rose-300 border border-rose-700/60'
+                                  : 'bg-amber-950 text-amber-300 border border-amber-700/60'
                           }`}
                         >
-                          {isReturn ? '반납·회수' : '공급·투입'}
+                          {isReturn
+                            ? '반납·회수'
+                            : isInitial
+                              ? '[초기]'
+                              : isDispense
+                                ? '[배출]'
+                                : '[보충]'}
                         </span>
                         <span className="font-medium text-slate-100 truncate">
                           {log.productName}
@@ -945,17 +957,35 @@ export const MachineQuadPanel: React.FC<MachineQuadPanelProps> = ({
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0 font-mono-num">
-                      <span className={isReturn ? 'text-emerald-300' : 'text-amber-300'}>
-                        {isReturn ? `+${formatNumber(log.quantity)}개(보관)` : `${formatNumber(log.quantity)}개`}
+                      <span
+                        className={
+                          isReturn
+                            ? 'text-emerald-300'
+                            : isDispense
+                              ? 'text-rose-300'
+                              : isInitial
+                                ? 'text-blue-300'
+                                : 'text-amber-300'
+                        }
+                      >
+                        {isReturn
+                          ? `+${formatNumber(log.quantity)}개(보관)`
+                          : isDispense
+                            ? `-${formatNumber(log.quantity)}개`
+                            : `+${formatNumber(log.quantity)}개`}
                       </span>
                       <span className="text-slate-400">
-                        {isReturn ? `-${formatKRW(log.totalAmount)}` : formatKRW(log.totalAmount)}
+                        {isReturn
+                          ? `-${formatKRW(log.totalAmount)}`
+                          : isDispense
+                            ? '출고'
+                            : formatKRW(log.totalAmount)}
                       </span>
                       <button
                         type="button"
                         onClick={() => onDeleteSupplyLog(log.id)}
                         title="이력 삭제 및 재고 복원"
-                        aria-label="공급 또는 반납 이력 삭제"
+                        aria-label="투입, 반납 또는 배출 이력 삭제"
                         className="p-1 text-slate-500 hover:text-rose-400 rounded cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" />

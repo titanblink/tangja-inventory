@@ -9,6 +9,8 @@ import {
 } from 'lucide-react';
 import type { AppState } from '../types';
 import {
+  computeAllTimeCashflow,
+  computeMonthSummary,
   computeMachineProfitability,
   computeReplenishmentAlerts,
   exportMonthlyCSV,
@@ -68,6 +70,21 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     () => computeReplenishmentAlerts(state),
     [state]
   );
+
+  const cashflowSummary = useMemo(() => {
+    if (periodScope === 'all') {
+      return computeAllTimeCashflow(state);
+    }
+    const ms = computeMonthSummary(yearMonth, state);
+    return {
+      totalRevenue: ms.totalRevenue,
+      totalReplenishCost: ms.totalSupply,
+      totalInitialAmount: ms.totalInitial,
+      totalOperatingProfit: ms.totalProfit,
+      totalPurchase: ms.totalPurchase,
+      cashflowProfit: ms.cashflowProfit,
+    };
+  }, [state, periodScope, yearMonth]);
 
   // Scoped active/inactive filtered list (before search query) for aggregate KPIs & leaderboard
   const scopedMachines = useMemo(() => {
@@ -234,12 +251,12 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs font-medium text-slate-500">{periodLabel} 사입 원가 (공급액)</p>
+          <p className="text-xs font-medium text-slate-500">{periodLabel} 추가 보충 원가</p>
           <p className="mt-2 text-2xl font-bold text-amber-700 font-mono-num">
             {formatKRW(dashboardSummary.totalSupplyCost)}
           </p>
           <p className="mt-1.5 text-xs text-slate-500 font-mono-num">
-            매출 대비 원가율 {dashboardSummary.avgCostRatioPct.toFixed(1)}% · 투입{' '}
+            매출 대비 원가율 {dashboardSummary.avgCostRatioPct.toFixed(1)}% · 보충{' '}
             {formatNumber(dashboardSummary.totalSupplyQty)}개
           </p>
         </div>
@@ -285,6 +302,33 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         </div>
       </div>
 
+      {/* Cashflow Summary Strip (Total Purchases vs Total Revenue) */}
+      <div className="bg-white border border-slate-200 rounded-xl px-5 py-3 flex flex-wrap items-center justify-between gap-4 text-xs">
+        <span className="font-semibold text-slate-700">
+          {periodLabel} 현금흐름 손익 (총 사입액 대비 총 매출액 기준)
+        </span>
+        <div className="flex flex-wrap items-center gap-5 font-mono-num">
+          <span className="text-slate-600">
+            총 매출액{' '}
+            <strong className="text-slate-900">{formatKRW(cashflowSummary.totalRevenue)}</strong>
+          </span>
+          <span className="text-slate-600">
+            총 사입액{' '}
+            <strong className="text-rose-700">{formatKRW(cashflowSummary.totalPurchase)}</strong>
+          </span>
+          <span className="text-slate-600">
+            현금흐름 손익{' '}
+            <strong
+              className={
+                cashflowSummary.cashflowProfit >= 0 ? 'text-emerald-700' : 'text-rose-700'
+              }
+            >
+              {formatKRW(cashflowSummary.cashflowProfit)}
+            </strong>
+          </span>
+        </div>
+      </div>
+
       {/* Top 5 Machine Profitability Leaderboard (Revenue vs Cost Visual Comparison) */}
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
@@ -293,7 +337,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               기계별 수익성 TOP 5 순위 ({periodLabel})
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              각 기계의 총 매출 대비 사입 원가(공급 원가)와 순수익 비중을 비교합니다.
+              각 기계의 총 매출 대비 추가 보충 원가와 순수익 비중을 비교합니다.
             </p>
           </div>
 

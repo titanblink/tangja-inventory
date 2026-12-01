@@ -43,7 +43,7 @@ export interface SupplyLogItem {
   quantity: number;
   unitPrice: number;
   totalAmount: number;
-  type?: 'supply' | 'return'; // 'supply' (공급) | 'return' (제품교환 반납/회수 -> 보관재고로 복귀)
+  type?: 'initial' | 'supply' | 'return' | 'dispense'; // 'initial' (초기 세팅) | 'supply' (추가 보충) | 'return' (반납/회수) | 'dispense' (배출/판매)
   memo?: string;
 }
 
@@ -74,10 +74,13 @@ export interface AppState {
 export interface DaySummary {
   date: string;
   revenue: number; // 매출액 (sum of machine revenues)
-  supplyAmount: number; // 공급액 (sum of supplyLogs.totalAmount)
-  profit: number; // 수익금 (매출액 - 공급액)
+  supplyAmount: number; // 당일 원가(추가 보충 - 반납)
+  profit: number; // 수익금 (매출액 - 추가 보충 원가)
   purchaseAmount: number; // 사입액 (sum of purchases on this date)
-  supplyCount: number; // total qty supplied
+  supplyCount: number; // total qty replenished (추가 보충 - 반납)
+  initialAmount: number; // 초기 세팅 금액 (기계 투입 재고 이동, 일 수익금 미차감)
+  initialCount: number; // 초기 세팅 수량
+  dispenseCount: number; // 당일 배출(판매/뽑힘) 수량
   hasData: boolean;
 }
 

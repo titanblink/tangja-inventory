@@ -2,6 +2,7 @@ import React from 'react';
 import { ChevronLeft, ChevronRight, Download, Calendar } from 'lucide-react';
 import type { AppState } from '../types';
 import {
+  computeAllTimeCashflow,
   computeMonthSummary,
   exportMonthlyCSV,
   formatCompactKRW,
@@ -29,6 +30,7 @@ export const MonthlyDiaryView: React.FC<MonthlyDiaryViewProps> = ({
   const [year, month] = yearMonth.split('-').map(Number);
   const todayStr = getTodayStr();
   const monthSummary = computeMonthSummary(yearMonth, state);
+  const allTimeCashflow = computeAllTimeCashflow(state);
 
   const firstDayOfWeek = new Date(year, month - 1, 1).getDay();
   const daysInMonth = monthSummary.daysInMonth;
@@ -128,17 +130,17 @@ export const MonthlyDiaryView: React.FC<MonthlyDiaryViewProps> = ({
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs font-medium text-slate-500">월 총 공급액 (기계 투입)</p>
+          <p className="text-xs font-medium text-slate-500">월 총 원가(보충)</p>
           <p className="mt-2 text-2xl font-bold text-amber-700 font-mono-num">
             {formatKRW(monthSummary.totalSupply)}
           </p>
           <p className="mt-1 text-xs text-slate-500">
-            보관 재고에서 차감된 순공급 원가 (공급-반납)
+            추가 보충 원가 (초기 세팅 {formatKRW(monthSummary.totalInitial)} 미차감)
           </p>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs font-medium text-slate-500">월 총 수익금 (매출 - 공급)</p>
+          <p className="text-xs font-medium text-slate-500">월 총 수익금 (매출 - 보충원가)</p>
           <p
             className={`mt-2 text-2xl font-bold font-mono-num ${
               monthSummary.totalProfit >= 0 ? 'text-emerald-700' : 'text-rose-700'
@@ -165,19 +167,53 @@ export const MonthlyDiaryView: React.FC<MonthlyDiaryViewProps> = ({
           <p className="mt-2 text-2xl font-bold text-rose-700 font-mono-num">
             {formatKRW(monthSummary.totalPurchase)}
           </p>
-          <p className="mt-1 text-xs text-slate-500">
-            일별 사입액 클릭 시 재고관리로 이동
+          <p className="mt-1 text-xs text-slate-500 font-mono-num">
+            월 현금흐름(매출-사입){' '}
+            <strong
+              className={
+                monthSummary.cashflowProfit >= 0 ? 'text-emerald-700' : 'text-rose-700'
+              }
+            >
+              {formatKRW(monthSummary.cashflowProfit)}
+            </strong>
           </p>
+        </div>
+      </div>
+
+      {/* All-Time Cashflow Summary Strip (Total Revenue vs Total Purchases) */}
+      <div className="bg-white border border-slate-200 rounded-xl px-5 py-3 flex flex-wrap items-center justify-between gap-4 text-xs">
+        <span className="font-semibold text-slate-700">
+          전체 누적 현금흐름 (총 매출 vs 총 사입)
+        </span>
+        <div className="flex flex-wrap items-center gap-5 font-mono-num">
+          <span className="text-slate-600">
+            누적 총 매출{' '}
+            <strong className="text-slate-900">{formatKRW(allTimeCashflow.totalRevenue)}</strong>
+          </span>
+          <span className="text-slate-600">
+            누적 총 사입액{' '}
+            <strong className="text-rose-700">{formatKRW(allTimeCashflow.totalPurchase)}</strong>
+          </span>
+          <span className="text-slate-600">
+            누적 현금흐름 손익{' '}
+            <strong
+              className={
+                allTimeCashflow.cashflowProfit >= 0 ? 'text-emerald-700' : 'text-rose-700'
+              }
+            >
+              {formatKRW(allTimeCashflow.cashflowProfit)}
+            </strong>
+          </span>
         </div>
       </div>
 
       {/* Diary Instruction Strip */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-slate-500">
         <span>
-          날짜 칸을 클릭하면 해당일의 기계별 매출·공급 상세 입력 화면으로 이동합니다.
+          날짜 칸을 클릭하면 해당일의 기계별 매출·투입 상세 입력 화면으로 이동합니다.
         </span>
         <span>
-          각 칸 순서: 매출액 / 공급액 / 수익금 / 사입액 (사입액 클릭 시 재고관리 전환)
+          각 칸 순서: 매출액 / 보충원가 / 수익금 / 사입액 (사입액 클릭 시 재고관리 전환)
         </span>
       </div>
 
@@ -251,14 +287,14 @@ export const MonthlyDiaryView: React.FC<MonthlyDiaryViewProps> = ({
                   >
                     {dayNum}
                   </span>
-                  {summary.supplyCount > 0 && (
+                  {(summary.supplyCount + summary.initialCount) > 0 && (
                     <span className="text-[11px] text-slate-400 tabular-nums">
-                      투입 {summary.supplyCount}개
+                      투입 {summary.supplyCount + summary.initialCount}개
                     </span>
                   )}
                 </div>
 
-                {/* Strict 4-Line Order: 매출액 -> 공급액 -> 수익금 -> 사입액 */}
+                {/* Strict 4-Line Order: 매출액 -> 보충원가 -> 수익금 -> 사입액 */}
                 <div className="space-y-1 text-[11px] leading-tight">
                   <div className="flex items-center justify-between gap-1">
                     <span className="text-slate-500 shrink-0">매출액</span>
@@ -272,7 +308,7 @@ export const MonthlyDiaryView: React.FC<MonthlyDiaryViewProps> = ({
                   </div>
 
                   <div className="flex items-center justify-between gap-1">
-                    <span className="text-slate-500 shrink-0">공급액</span>
+                    <span className="text-slate-500 shrink-0">보충원가</span>
                     <span
                       className={`font-mono-num font-medium truncate ${
                         summary.supplyAmount > 0 ? 'text-amber-700' : 'text-slate-300'

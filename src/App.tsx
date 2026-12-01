@@ -224,6 +224,7 @@ export default function App() {
         user!.uid,
         () => activeStoreIdRef.current,
         (cloudState) => {
+          stateRef.current = cloudState;
           setState(cloudState);
           setCloudSynced(true);
           try {
@@ -305,12 +306,13 @@ export default function App() {
 
   const updateAppState = useCallback(
     (updater: (prev: AppState) => AppState) => {
-      setState((prev) => {
-        if (!prev) return prev;
-        const next = updater(prev);
-        persistLocal(next);
-        return next;
-      });
+      const current = stateRef.current;
+      if (!current) return;
+      const next = updater(current);
+      if (next === current) return;
+      stateRef.current = next;
+      setState(next);
+      persistLocal(next);
     },
     [persistLocal]
   );
@@ -501,10 +503,13 @@ export default function App() {
 
   const handleAddSupplyLog = (dateStr: string, item: Omit<SupplyLogItem, 'id'>) => {
     const storeId = activeStoreIdRef.current;
-    const newId = `sup-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const isDispense = item.type === 'dispense';
+    const newId = `${isDispense ? 'disp' : 'sup'}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const cleanName = normalizeProductName(item.productName);
     let updatedMachine: MachineConfig | null = null;
     let updatedRecord: DailyRecord | null = null;
+    let appliedQty = Math.max(0, Math.round(Number(item.quantity) || 0));
+    let resolvedName = cleanName;
 
     updateAppState((prev) =>
       mutateActiveBranch(prev, (branch) => {
@@ -514,17 +519,87 @@ export default function App() {
           supplyLogs: [],
         };
 
+        if (isDispense) {
+          let dispenseApplied = 0;
+          const nextMachines = branch.machines.map((m) => {
+            if (m.id !== item.machineId) return m;
+            let machineChanged = false;
+            const nextSlots = m.slots.map((s) => {
+              if (s.slotIndex !== item.slotIndex) return s;
+              const metrics = getSlotLiveMetrics(s, dateStr);
+              const actual = Math.min(appliedQty, metrics.machineStock);
+              if (actual <= 0) return s;
+              machineChanged = true;
+              dispenseApplied = actual;
+              resolvedName = cleanName || normalizeProductName(s.productName) || `${item.machineId}번(${item.slotIndex}칸) 제품`;
+              const baseHistory =
+                s.pickedHistory ??
+                (s.pickedDate && s.todayPicked ? { [s.pickedDate]: s.todayPicked } : {});
+              const nextTodayPicked = metrics.todayPicked + actual;
+              return {
+                ...s,
+                quantity: Math.max(0, metrics.machineStock - actual),
+                salePrice: metrics.salePrice,
+                todayPicked: nextTodayPicked,
+                totalPicked: metrics.totalPicked + actual,
+                pickedDate: dateStr,
+                pickedHistory: {
+                  ...baseHistory,
+                  [dateStr]: nextTodayPicked,
+                },
+              };
+            });
+            if (!machineChanged) return m;
+            updatedMachine = { ...m, slots: nextSlots };
+            return updatedMachine;
+          });
+
+          if (dispenseApplied <= 0) {
+            appliedQty = 0;
+            return branch;
+          }
+          appliedQty = dispenseApplied;
+
+          updatedRecord = {
+            ...existingRecord,
+            supplyLogs: [
+              ...existingRecord.supplyLogs,
+              {
+                ...item,
+                id: newId,
+                productName: resolvedName,
+                quantity: appliedQty,
+                totalAmount: appliedQty * item.unitPrice,
+                type: 'dispense',
+              },
+            ],
+          };
+
+          return {
+            ...branch,
+            machines: nextMachines,
+            dailyRecords: {
+              ...branch.dailyRecords,
+              [dateStr]: updatedRecord,
+            },
+          };
+        }
+
         const nextMachines = branch.machines.map((m) => {
           if (m.id !== item.machineId) return m;
           updatedMachine = {
             ...m,
             slots: m.slots.map((s) => {
               if (s.slotIndex !== item.slotIndex) return s;
+              const nextQty =
+                item.type === 'initial'
+                  ? Math.max(0, item.quantity)
+                  : Math.max(0, (s.quantity || 0) + item.quantity);
               return {
                 ...s,
                 productName: cleanName,
                 unitPrice: item.unitPrice > 0 ? item.unitPrice : s.unitPrice,
-                quantity: Math.max(0, (s.quantity || 0) + item.quantity),
+                quantity: nextQty,
               };
             }),
           };
@@ -555,20 +630,444 @@ export default function App() {
       })
     );
 
+    if (isDispense && appliedQty <= 0) {
+      showToast('선택한 기계 칸의 잔여 수량이 부족하여 배출을 기록할 수 없습니다.');
+      return;
+    }
+
     if (user) {
       if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
       if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
     }
 
     showToast(
-      `${item.machineId}번(${item.slotIndex}칸)에 ${cleanName} ${item.quantity}개 공급 완료`
+      isDispense
+        ? `${item.machineId}번(${item.slotIndex}칸) ${resolvedName} ${appliedQty}개 배출(판매) 기록 완료`
+        : item.type === 'initial'
+          ? `${item.machineId}번(${item.slotIndex}칸) ${cleanName} ${item.quantity}개 초기 세팅 완료`
+          : `${item.machineId}번(${item.slotIndex}칸)에 ${cleanName} ${item.quantity}개 추가 보충 완료`
     );
+  };
+
+  const handleApplyQuantitySettlement = (
+    dateStr: string,
+    payload: {
+      machineId: number;
+      slotIndex: number;
+      productName: string;
+      replenishQty: number;
+      dispenseQty: number;
+      unitPrice: number;
+    }
+  ) => {
+    const storeId = activeStoreIdRef.current;
+    const cleanName = normalizeProductName(payload.productName);
+    const repQty = Math.max(0, Math.round(Number(payload.replenishQty) || 0));
+    const dispQty = Math.max(0, Math.round(Number(payload.dispenseQty) || 0));
+    if (repQty === 0 && dispQty === 0) return;
+
+    let updatedMachine: MachineConfig | null = null;
+    let updatedRecord: DailyRecord | null = null;
+    let appliedDispense = 0;
+    let resolvedName = cleanName;
+    let blockedInsufficientStock = false;
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        const existingRecord = branch.dailyRecords[dateStr] ?? {
+          date: dateStr,
+          machineRevenues: {},
+          supplyLogs: [],
+        };
+
+        let unitPriceUsed = Math.max(0, Math.round(Number(payload.unitPrice) || 0));
+        let changed = false;
+
+        const nextMachines = branch.machines.map((m) => {
+          if (m.id !== payload.machineId) return m;
+          const nextSlots = m.slots.map((s) => {
+            if (s.slotIndex !== payload.slotIndex) return s;
+            const metrics = getSlotLiveMetrics(s, dateStr);
+            const fallbackName = normalizeProductName(s.productName);
+            resolvedName =
+              cleanName || fallbackName || `${payload.machineId}번(${payload.slotIndex}칸) 제품`;
+            unitPriceUsed = unitPriceUsed > 0 ? unitPriceUsed : metrics.unitPrice;
+
+            const stockAfterSupply = metrics.machineStock + repQty;
+            if (dispQty > stockAfterSupply) {
+              blockedInsufficientStock = true;
+              return s;
+            }
+
+            changed = true;
+            appliedDispense = dispQty;
+            const finalQty = Math.max(0, stockAfterSupply - dispQty);
+
+            if (dispQty > 0) {
+              const baseHistory =
+                s.pickedHistory ??
+                (s.pickedDate && s.todayPicked ? { [s.pickedDate]: s.todayPicked } : {});
+              const nextTodayPicked = metrics.todayPicked + dispQty;
+              return {
+                ...s,
+                productName: repQty > 0 ? resolvedName : s.productName || resolvedName,
+                unitPrice: unitPriceUsed > 0 ? unitPriceUsed : s.unitPrice,
+                quantity: finalQty,
+                salePrice: metrics.salePrice,
+                todayPicked: nextTodayPicked,
+                totalPicked: metrics.totalPicked + dispQty,
+                pickedDate: dateStr,
+                pickedHistory: {
+                  ...baseHistory,
+                  [dateStr]: nextTodayPicked,
+                },
+              };
+            }
+
+            return {
+              ...s,
+              productName: resolvedName,
+              unitPrice: unitPriceUsed > 0 ? unitPriceUsed : s.unitPrice,
+              quantity: finalQty,
+            };
+          });
+
+          if (!changed) return m;
+          updatedMachine = { ...m, slots: nextSlots };
+          return updatedMachine;
+        });
+
+        if (!changed || blockedInsufficientStock) {
+          return branch;
+        }
+
+        const nextLogs = [...existingRecord.supplyLogs];
+        const ts = Date.now();
+        if (repQty > 0) {
+          nextLogs.push({
+            id: `sup-${ts}-${Math.random().toString(36).slice(2, 6)}`,
+            machineId: payload.machineId,
+            slotIndex: payload.slotIndex,
+            productName: resolvedName,
+            quantity: repQty,
+            unitPrice: unitPriceUsed,
+            totalAmount: repQty * unitPriceUsed,
+            type: 'supply',
+          });
+        }
+        if (appliedDispense > 0) {
+          nextLogs.push({
+            id: `disp-${ts}-${Math.random().toString(36).slice(2, 6)}`,
+            machineId: payload.machineId,
+            slotIndex: payload.slotIndex,
+            productName: resolvedName,
+            quantity: appliedDispense,
+            unitPrice: unitPriceUsed,
+            totalAmount: appliedDispense * unitPriceUsed,
+            type: 'dispense',
+          });
+        }
+
+        updatedRecord = {
+          ...existingRecord,
+          supplyLogs: nextLogs,
+        };
+
+        return {
+          ...branch,
+          machines: nextMachines,
+          dailyRecords: {
+            ...branch.dailyRecords,
+            [dateStr]: updatedRecord,
+          },
+        };
+      })
+    );
+
+    if (blockedInsufficientStock) {
+      showToast('배출수량이 반영 가능한 잔여 재고를 초과하여 처리할 수 없습니다.');
+      return;
+    }
+
+    if (user) {
+      if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+      if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
+    }
+
+    if (repQty > 0 && appliedDispense > 0) {
+      showToast(
+        `${payload.machineId}번(${payload.slotIndex}칸) ${resolvedName} 보충 +${repQty}개 · 배출 -${appliedDispense}개 재고 반영 완료`
+      );
+    } else if (repQty > 0) {
+      showToast(
+        `${payload.machineId}번(${payload.slotIndex}칸) ${resolvedName} ${repQty}개 보충 반영 완료`
+      );
+    } else if (appliedDispense > 0) {
+      showToast(
+        `${payload.machineId}번(${payload.slotIndex}칸) ${resolvedName} ${appliedDispense}개 배출 반영 완료`
+      );
+    }
+  };
+
+  const handleApplyBatchQuantitySettlement = (
+    dateStr: string,
+    machineId: number,
+    entries: Array<{
+      slotIndex: number;
+      productName: string;
+      replenishQty: number;
+      dispenseQty: number;
+      unitPrice: number;
+    }>
+  ) => {
+    const storeId = activeStoreIdRef.current;
+    const sanitized = entries
+      .map((entry) => ({
+        slotIndex: entry.slotIndex,
+        cleanName: normalizeProductName(entry.productName),
+        repQty: Math.max(0, Math.round(Number(entry.replenishQty) || 0)),
+        dispQty: Math.max(0, Math.round(Number(entry.dispenseQty) || 0)),
+        unitPrice: Math.max(0, Math.round(Number(entry.unitPrice) || 0)),
+      }))
+      .filter((entry) => entry.repQty > 0 || entry.dispQty > 0);
+
+    if (sanitized.length === 0) return;
+
+    const entryBySlot = new Map(sanitized.map((entry) => [entry.slotIndex, entry]));
+
+    let updatedMachine: MachineConfig | null = null;
+    let updatedRecord: DailyRecord | null = null;
+    let blockedInsufficientStock = false;
+    let totalReplenish = 0;
+    let totalDispense = 0;
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        const existingRecord = branch.dailyRecords[dateStr] ?? {
+          date: dateStr,
+          machineRevenues: {},
+          supplyLogs: [],
+        };
+
+        const logsToAppend: SupplyLogItem[] = [];
+        const ts = Date.now();
+        let machineChanged = false;
+
+        const nextMachines = branch.machines.map((m) => {
+          if (m.id !== machineId) return m;
+          const nextSlots = m.slots.map((s) => {
+            const entry = entryBySlot.get(s.slotIndex);
+            if (!entry) return s;
+
+            const metrics = getSlotLiveMetrics(s, dateStr);
+            const fallbackName = normalizeProductName(s.productName);
+            const resolvedName =
+              entry.cleanName || fallbackName || `${machineId}번(${s.slotIndex}칸) 제품`;
+            const unitPriceUsed = entry.unitPrice > 0 ? entry.unitPrice : metrics.unitPrice;
+            const stockAfterSupply = metrics.machineStock + entry.repQty;
+
+            if (entry.dispQty > stockAfterSupply) {
+              blockedInsufficientStock = true;
+              return s;
+            }
+
+            machineChanged = true;
+            totalReplenish += entry.repQty;
+            totalDispense += entry.dispQty;
+            const finalQty = Math.max(0, stockAfterSupply - entry.dispQty);
+
+            if (entry.repQty > 0) {
+              logsToAppend.push({
+                id: `sup-${ts}-${s.slotIndex}-${Math.random().toString(36).slice(2, 6)}`,
+                machineId,
+                slotIndex: s.slotIndex,
+                productName: resolvedName,
+                quantity: entry.repQty,
+                unitPrice: unitPriceUsed,
+                totalAmount: entry.repQty * unitPriceUsed,
+                type: 'supply',
+              });
+            }
+
+            if (entry.dispQty > 0) {
+              logsToAppend.push({
+                id: `disp-${ts}-${s.slotIndex}-${Math.random().toString(36).slice(2, 6)}`,
+                machineId,
+                slotIndex: s.slotIndex,
+                productName: resolvedName,
+                quantity: entry.dispQty,
+                unitPrice: unitPriceUsed,
+                totalAmount: entry.dispQty * unitPriceUsed,
+                type: 'dispense',
+              });
+              const baseHistory =
+                s.pickedHistory ??
+                (s.pickedDate && s.todayPicked ? { [s.pickedDate]: s.todayPicked } : {});
+              const nextTodayPicked = metrics.todayPicked + entry.dispQty;
+              return {
+                ...s,
+                productName: entry.repQty > 0 ? resolvedName : s.productName || resolvedName,
+                unitPrice: unitPriceUsed > 0 ? unitPriceUsed : s.unitPrice,
+                quantity: finalQty,
+                salePrice: metrics.salePrice,
+                todayPicked: nextTodayPicked,
+                totalPicked: metrics.totalPicked + entry.dispQty,
+                pickedDate: dateStr,
+                pickedHistory: {
+                  ...baseHistory,
+                  [dateStr]: nextTodayPicked,
+                },
+              };
+            }
+
+            return {
+              ...s,
+              productName: resolvedName,
+              unitPrice: unitPriceUsed > 0 ? unitPriceUsed : s.unitPrice,
+              quantity: finalQty,
+            };
+          });
+
+          if (!machineChanged || blockedInsufficientStock) return m;
+          updatedMachine = { ...m, slots: nextSlots };
+          return updatedMachine;
+        });
+
+        if (!machineChanged || blockedInsufficientStock || logsToAppend.length === 0) {
+          return branch;
+        }
+
+        updatedRecord = {
+          ...existingRecord,
+          supplyLogs: [...existingRecord.supplyLogs, ...logsToAppend],
+        };
+
+        return {
+          ...branch,
+          machines: nextMachines,
+          dailyRecords: {
+            ...branch.dailyRecords,
+            [dateStr]: updatedRecord,
+          },
+        };
+      })
+    );
+
+    if (blockedInsufficientStock) {
+      showToast('배출수량이 반영 가능한 잔여 재고를 초과한 칸이 있어 처리할 수 없습니다.');
+      return;
+    }
+
+    if (user) {
+      if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+      if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
+    }
+
+    showToast(
+      `${machineId}번 기계 4종 일괄 반영 완료 (보충 +${totalReplenish}개 · 배출 -${totalDispense}개)`
+    );
+  };
+
+  const handleAddBatchInitialLogs = (
+    dateStr: string,
+    machineId: number,
+    entries: Array<{
+      slotIndex: number;
+      productName: string;
+      quantity: number;
+      unitPrice: number;
+    }>
+  ) => {
+    const storeId = activeStoreIdRef.current;
+    const sanitized = entries
+      .map((entry) => ({
+        slotIndex: entry.slotIndex,
+        cleanName: normalizeProductName(entry.productName),
+        quantity: Math.max(0, Math.round(Number(entry.quantity) || 0)),
+        unitPrice: Math.max(0, Math.round(Number(entry.unitPrice) || 0)),
+      }))
+      .filter((entry) => entry.cleanName !== '' && entry.quantity > 0);
+
+    if (sanitized.length === 0) return;
+    const entryBySlot = new Map(sanitized.map((entry) => [entry.slotIndex, entry]));
+
+    let updatedMachine: MachineConfig | null = null;
+    let updatedRecord: DailyRecord | null = null;
+    let totalQty = 0;
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        const existingRecord = branch.dailyRecords[dateStr] ?? {
+          date: dateStr,
+          machineRevenues: {},
+          supplyLogs: [],
+        };
+
+        const logsToAppend: SupplyLogItem[] = [];
+        const ts = Date.now();
+        let machineChanged = false;
+
+        const nextMachines = branch.machines.map((m) => {
+          if (m.id !== machineId) return m;
+          const nextSlots = m.slots.map((s) => {
+            const entry = entryBySlot.get(s.slotIndex);
+            if (!entry) return s;
+            machineChanged = true;
+            const unitPriceUsed = entry.unitPrice > 0 ? entry.unitPrice : s.unitPrice;
+            totalQty += entry.quantity;
+            logsToAppend.push({
+              id: `init-${ts}-${s.slotIndex}-${Math.random().toString(36).slice(2, 6)}`,
+              machineId,
+              slotIndex: s.slotIndex,
+              productName: entry.cleanName,
+              quantity: entry.quantity,
+              unitPrice: unitPriceUsed,
+              totalAmount: entry.quantity * unitPriceUsed,
+              type: 'initial',
+            });
+            return {
+              ...s,
+              productName: entry.cleanName,
+              unitPrice: unitPriceUsed,
+              quantity: entry.quantity,
+            };
+          });
+          if (!machineChanged) return m;
+          updatedMachine = { ...m, slots: nextSlots };
+          return updatedMachine;
+        });
+
+        if (!machineChanged || logsToAppend.length === 0) return branch;
+
+        updatedRecord = {
+          ...existingRecord,
+          supplyLogs: [...existingRecord.supplyLogs, ...logsToAppend],
+        };
+
+        return {
+          ...branch,
+          machines: nextMachines,
+          dailyRecords: {
+            ...branch.dailyRecords,
+            [dateStr]: updatedRecord,
+          },
+        };
+      })
+    );
+
+    if (user) {
+      if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+      if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
+    }
+
+    showToast(`${machineId}번 기계 4종 초기 세팅 ${sanitized.length}칸 (총 ${totalQty}개) 완료`);
   };
 
   const handleDeleteSupplyLog = (dateStr: string, logId: string) => {
     const storeId = activeStoreIdRef.current;
     let updatedMachine: MachineConfig | null = null;
     let updatedRecord: DailyRecord | null = null;
+    let deletedType: SupplyLogItem['type'] | undefined;
 
     updateAppState((prev) =>
       mutateActiveBranch(prev, (branch) => {
@@ -576,19 +1075,44 @@ export default function App() {
         if (!existingRecord) return branch;
         const targetLog = existingRecord.supplyLogs.find((l) => l.id === logId);
         if (!targetLog) return branch;
+        deletedType = targetLog.type;
 
         const isReturnLog = targetLog.type === 'return';
+        const isDispenseLog = targetLog.type === 'dispense';
         const nextMachines = branch.machines.map((m) => {
           if (m.id !== targetLog.machineId) return m;
           updatedMachine = {
             ...m,
             slots: m.slots.map((s) => {
               if (s.slotIndex !== targetLog.slotIndex) return s;
-              if (
-                normalizeProductName(s.productName).toLowerCase() !==
-                normalizeProductName(targetLog.productName).toLowerCase()
-              ) {
+              const slotNameKey = normalizeProductName(s.productName).toLowerCase();
+              const logNameKey = normalizeProductName(targetLog.productName).toLowerCase();
+              if (slotNameKey && slotNameKey !== logNameKey) {
                 return s;
+              }
+              if (isDispenseLog) {
+                const metrics = getSlotLiveMetrics(s, dateStr);
+                const nextDatePicked = Math.max(0, metrics.todayPicked - targetLog.quantity);
+                const nextHistory = {
+                  ...(s.pickedHistory ??
+                    (s.pickedDate && s.todayPicked ? { [s.pickedDate]: s.todayPicked } : {})),
+                };
+                if (nextDatePicked > 0) {
+                  nextHistory[dateStr] = nextDatePicked;
+                } else {
+                  delete nextHistory[dateStr];
+                }
+                return {
+                  ...s,
+                  quantity: Math.max(0, (s.quantity || 0) + targetLog.quantity),
+                  todayPicked:
+                    s.pickedDate === dateStr || !s.pickedDate ? nextDatePicked : s.todayPicked,
+                  totalPicked: Math.max(
+                    nextDatePicked,
+                    metrics.totalPicked - targetLog.quantity
+                  ),
+                  pickedHistory: nextHistory,
+                };
               }
               return {
                 ...s,
@@ -623,7 +1147,11 @@ export default function App() {
       if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
     }
 
-    showToast('내역을 삭제하고 보관 재고를 되돌렸습니다.');
+    showToast(
+      deletedType === 'dispense'
+        ? '배출 내역을 삭제하고 기계 수량을 복원했습니다.'
+        : '내역을 삭제하고 재고를 되돌렸습니다.'
+    );
   };
 
   const handleResetDailyRevenueAndSupply = (dateStr: string) => {
@@ -645,20 +1173,48 @@ export default function App() {
         }
 
         const slotDeltaMap = new Map<string, number>();
+        const dispenseRevertMap = new Map<string, number>();
         for (const log of logs) {
           const isReturnLog = log.type === 'return';
+          const isDispenseLog = log.type === 'dispense';
           const key = `${log.machineId}::${log.slotIndex}::${normalizeProductName(log.productName).toLowerCase()}`;
-          const delta = isReturnLog ? log.quantity : -log.quantity;
+          const delta = isReturnLog || isDispenseLog ? log.quantity : -log.quantity;
           slotDeltaMap.set(key, (slotDeltaMap.get(key) ?? 0) + delta);
+          if (isDispenseLog) {
+            const slotKey = `${log.machineId}::${log.slotIndex}`;
+            dispenseRevertMap.set(slotKey, (dispenseRevertMap.get(slotKey) ?? 0) + log.quantity);
+          }
         }
 
         const nextMachines = branch.machines.map((m) => {
           let changed = false;
           const nextSlots = m.slots.map((s) => {
             const key = `${m.id}::${s.slotIndex}::${normalizeProductName(s.productName).toLowerCase()}`;
-            const delta = slotDeltaMap.get(key);
-            if (!delta) return s;
+            const delta = slotDeltaMap.get(key) ?? 0;
+            const dispenseRevert = dispenseRevertMap.get(`${m.id}::${s.slotIndex}`) ?? 0;
+            if (!delta && !dispenseRevert) return s;
             changed = true;
+            if (dispenseRevert > 0) {
+              const metrics = getSlotLiveMetrics(s, dateStr);
+              const nextDatePicked = Math.max(0, metrics.todayPicked - dispenseRevert);
+              const nextHistory = {
+                ...(s.pickedHistory ??
+                  (s.pickedDate && s.todayPicked ? { [s.pickedDate]: s.todayPicked } : {})),
+              };
+              if (nextDatePicked > 0) {
+                nextHistory[dateStr] = nextDatePicked;
+              } else {
+                delete nextHistory[dateStr];
+              }
+              return {
+                ...s,
+                quantity: Math.max(0, (s.quantity || 0) + delta),
+                todayPicked:
+                  s.pickedDate === dateStr || !s.pickedDate ? nextDatePicked : s.todayPicked,
+                totalPicked: Math.max(nextDatePicked, metrics.totalPicked - dispenseRevert),
+                pickedHistory: nextHistory,
+              };
+            }
             return {
               ...s,
               quantity: Math.max(0, (s.quantity || 0) + delta),
@@ -696,7 +1252,7 @@ export default function App() {
       }
     }
 
-    showToast(`${dateStr} 공급액과 매출액을 0원으로 초기화했습니다.`);
+    showToast(`${dateStr} 당일 매출액 및 투입·배출 내역을 초기화했습니다.`);
   };
 
   const handleUpdateMachine = (
@@ -973,6 +1529,7 @@ export default function App() {
           let totalSuppliedQty = 0;
           for (const rec of Object.values(nextRecords)) {
             for (const log of rec.supplyLogs) {
+              if (log.type === 'dispense') continue;
               if (normalizeProductName(log.productName).toLowerCase() === origKey) {
                 const sign = log.type === 'return' ? -1 : 1;
                 totalSuppliedQty += sign * (Number(log.quantity) || 0);
@@ -1139,12 +1696,93 @@ export default function App() {
     });
   };
 
+  const syncDispenseLogsForDelta = (
+    existingLogs: SupplyLogItem[],
+    machineId: number,
+    slotIndex: number,
+    productName: string,
+    unitPrice: number,
+    delta: number
+  ): SupplyLogItem[] => {
+    if (delta === 0) return existingLogs;
+    const cleanName = normalizeProductName(productName) || `${machineId}번(${slotIndex}칸) 제품`;
+    const nextLogs = [...existingLogs];
+
+    if (delta > 0) {
+      const autoLogIdx = nextLogs.findIndex(
+        (l) =>
+          l.type === 'dispense' &&
+          l.machineId === machineId &&
+          l.slotIndex === slotIndex &&
+          l.id.startsWith('disp-pick-') &&
+          normalizeProductName(l.productName).toLowerCase() === cleanName.toLowerCase()
+      );
+      if (autoLogIdx >= 0) {
+        const target = nextLogs[autoLogIdx];
+        const nextQty = target.quantity + delta;
+        const price = target.unitPrice > 0 ? target.unitPrice : unitPrice;
+        nextLogs[autoLogIdx] = {
+          ...target,
+          quantity: nextQty,
+          unitPrice: price,
+          totalAmount: nextQty * price,
+        };
+      } else {
+        nextLogs.push({
+          id: `disp-pick-${machineId}-${slotIndex}-${Date.now()}`,
+          machineId,
+          slotIndex,
+          productName: cleanName,
+          quantity: delta,
+          unitPrice,
+          totalAmount: delta * unitPrice,
+          type: 'dispense',
+          memo: '기계관리 뽑힘 연동',
+        });
+      }
+      return nextLogs;
+    }
+
+    let remaining = Math.abs(delta);
+    const reversed: SupplyLogItem[] = [];
+    for (let i = nextLogs.length - 1; i >= 0; i--) {
+      const l = nextLogs[i];
+      if (
+        remaining > 0 &&
+        l.type === 'dispense' &&
+        l.machineId === machineId &&
+        l.slotIndex === slotIndex
+      ) {
+        if (l.quantity <= remaining) {
+          remaining -= l.quantity;
+          continue;
+        } else {
+          const reduced = l.quantity - remaining;
+          remaining = 0;
+          reversed.push({
+            ...l,
+            quantity: reduced,
+            totalAmount: reduced * l.unitPrice,
+          });
+          continue;
+        }
+      }
+      reversed.push(l);
+    }
+    return reversed.reverse();
+  };
+
   const handlePickSlot = (dateStr: string, machineId: number, slotIndex: number) => {
     const storeId = activeStoreIdRef.current;
     let updatedMachine: MachineConfig | null = null;
+    let updatedRecord: DailyRecord | null = null;
 
     updateAppState((prev) =>
       mutateActiveBranch(prev, (branch) => {
+        let pickedProductName = '';
+        let pickedUnitPrice = 0;
+        let didChange = false;
+
         const nextMachines = branch.machines.map((m) => {
           if (m.id !== machineId) return m;
           let changed = false;
@@ -1153,6 +1791,9 @@ export default function App() {
             const metrics = getSlotLiveMetrics(s, dateStr);
             if (metrics.machineStock <= 0) return s;
             changed = true;
+            didChange = true;
+            pickedProductName = s.productName;
+            pickedUnitPrice = metrics.unitPrice;
             const baseHistory =
               s.pickedHistory ??
               (s.pickedDate && s.todayPicked ? { [s.pickedDate]: s.todayPicked } : {});
@@ -1175,15 +1816,39 @@ export default function App() {
           return updatedMachine;
         });
 
+        if (!didChange) return branch;
+
+        const existingRecord = branch.dailyRecords[dateStr] ?? {
+          date: dateStr,
+          machineRevenues: {},
+          supplyLogs: [],
+        };
+        updatedRecord = {
+          ...existingRecord,
+          supplyLogs: syncDispenseLogsForDelta(
+            existingRecord.supplyLogs,
+            machineId,
+            slotIndex,
+            pickedProductName,
+            pickedUnitPrice,
+            1
+          ),
+        };
+
         return {
           ...branch,
           machines: nextMachines,
+          dailyRecords: {
+            ...branch.dailyRecords,
+            [dateStr]: updatedRecord,
+          },
         };
       })
     );
 
-    if (user && updatedMachine) {
-      syncMachineDoc(user.uid, updatedMachine, storeId);
+    if (user) {
+      if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+      if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
     }
   };
 
@@ -1195,12 +1860,16 @@ export default function App() {
   ) => {
     const storeId = activeStoreIdRef.current;
     let updatedMachine: MachineConfig | null = null;
+    let updatedRecord: DailyRecord | null = null;
 
     updateAppState((prev) =>
       mutateActiveBranch(prev, (branch) => {
+        let appliedDelta = 0;
+        let pickedProductName = '';
+        let pickedUnitPrice = 0;
+
         const nextMachines = branch.machines.map((m) => {
           if (m.id !== machineId) return m;
-          let appliedDelta = 0;
           const nextSlots = m.slots.map((s) => {
             if (s.slotIndex !== slotIndex) return s;
             const metrics = getSlotLiveMetrics(s, dateStr);
@@ -1213,6 +1882,8 @@ export default function App() {
             if (delta === 0) return s;
 
             appliedDelta = delta;
+            pickedProductName = s.productName;
+            pickedUnitPrice = metrics.unitPrice;
             const baseHistory =
               s.pickedHistory ??
               (s.pickedDate && s.todayPicked ? { [s.pickedDate]: s.todayPicked } : {});
@@ -1236,15 +1907,39 @@ export default function App() {
           return updatedMachine;
         });
 
+        if (appliedDelta === 0) return branch;
+
+        const existingRecord = branch.dailyRecords[dateStr] ?? {
+          date: dateStr,
+          machineRevenues: {},
+          supplyLogs: [],
+        };
+        updatedRecord = {
+          ...existingRecord,
+          supplyLogs: syncDispenseLogsForDelta(
+            existingRecord.supplyLogs,
+            machineId,
+            slotIndex,
+            pickedProductName,
+            pickedUnitPrice,
+            appliedDelta
+          ),
+        };
+
         return {
           ...branch,
           machines: nextMachines,
+          dailyRecords: {
+            ...branch.dailyRecords,
+            [dateStr]: updatedRecord,
+          },
         };
       })
     );
 
-    if (user && updatedMachine) {
-      syncMachineDoc(user.uid, updatedMachine, storeId);
+    if (user) {
+      if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+      if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
     }
   };
 
@@ -1274,8 +1969,9 @@ export default function App() {
         supplyLogs: [],
       };
 
+      const isSupplyLog = (l: SupplyLogItem) => !l.type || l.type === 'supply';
       const matchingLogs = existingRecord.supplyLogs.filter(
-        (l) => l.machineId === machineId && l.slotIndex === slotIndex && l.type !== 'return'
+        (l) => l.machineId === machineId && l.slotIndex === slotIndex && isSupplyLog(l)
       );
       const prevSuppliedQty = matchingLogs.reduce(
         (sum, l) => sum + (Number(l.quantity) || 0),
@@ -1320,7 +2016,7 @@ export default function App() {
         for (let i = nextLogs.length - 1; i >= 0; i--) {
           const l = nextLogs[i];
           if (
-            l.type !== 'return' &&
+            isSupplyLog(l) &&
             l.machineId === machineId &&
             l.slotIndex === slotIndex &&
             normalizeProductName(l.productName).toLowerCase() === cleanName.toLowerCase()
@@ -1356,7 +2052,7 @@ export default function App() {
           const l = nextLogs[i];
           if (
             remainingToReduce > 0 &&
-            l.type !== 'return' &&
+            isSupplyLog(l) &&
             l.machineId === machineId &&
             l.slotIndex === slotIndex
           ) {
@@ -1820,7 +2516,11 @@ export default function App() {
             onBackToDiary={() => setActiveTab('diary')}
             onSelectDate={handleSelectDate}
             onUpdateMachineRevenue={handleUpdateMachineRevenue}
+            onChangeMachineType={handleChangeMachineType}
             onAddSupplyLog={handleAddSupplyLog}
+            onApplyQuantitySettlement={handleApplyQuantitySettlement}
+            onApplyBatchQuantitySettlement={handleApplyBatchQuantitySettlement}
+            onAddBatchInitialLogs={handleAddBatchInitialLogs}
             onDeleteSupplyLog={handleDeleteSupplyLog}
             onResetDayAmounts={handleResetDailyRevenueAndSupply}
             onUpdateDailyNote={handleUpdateDailyNote}

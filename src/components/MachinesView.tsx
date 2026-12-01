@@ -163,7 +163,7 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
       if (l.type === 'return') {
         machineNet -= amt;
         machineReturn += amt;
-      } else {
+      } else if (l.type !== 'initial' && l.type !== 'dispense') {
         machineNet += amt;
         const prev = slotMap.get(l.slotIndex) ?? { qty: 0, amount: 0 };
         slotMap.set(l.slotIndex, {
