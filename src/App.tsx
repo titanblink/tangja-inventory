@@ -54,6 +54,7 @@ import {
   normalizeAppState,
   normalizeProductName,
   resizeMachineSlots,
+  resolvePurchaseAmounts,
 } from './utils/calculations';
 
 const LOCAL_STORAGE_KEY = 'cranenote_state_v1';
@@ -89,7 +90,7 @@ function mutateActiveBranch(
     activeStoreId: resolved.id,
     stores: nextStores,
     machines: resolved.machines,
-    purchases: resolved.purchases ?? prev.purchases,
+    purchases: prev.purchases,
     dailyRecords: resolved.dailyRecords,
   };
 }
@@ -367,14 +368,17 @@ export default function App() {
     activeStoreIdRef.current = newId;
     updateAppState((prev) => {
       const existingStores = getAllStores(prev);
-      const nextStores = [...existingStores, newBranch];
+      const nextStores = [
+        ...existingStores,
+        { ...newBranch, purchases: prev.purchases },
+      ];
       return {
         ...prev,
         storeName: newBranch.name,
         activeStoreId: newBranch.id,
         stores: nextStores,
         machines: newBranch.machines,
-        purchases: [],
+        purchases: prev.purchases,
         dailyRecords: newBranch.dailyRecords,
       };
     });
@@ -382,7 +386,9 @@ export default function App() {
     if (user) {
       createStoreBranchInFirestore(user.uid, newBranch);
     }
-    showToast(`"${cleanName}" 매장을 추가했습니다. 재고·공급·결산이 매장별로 분리 저장됩니다.`);
+    showToast(
+      `"${cleanName}" 매장을 추가했습니다. 창고 보관 재고는 전 매장이 공유하며, 기계·정산은 매장별로 분리됩니다.`
+    );
   };
 
   const handleRenameStore = (storeId: string, rawName: string) => {
@@ -1343,16 +1349,22 @@ export default function App() {
   };
 
   const handleAddPurchases = (items: Omit<PurchaseRecord, 'id' | 'createdAt'>[]) => {
-    const storeId = activeStoreIdRef.current;
     const nowIso = new Date().toISOString();
-    const created: PurchaseRecord[] = items.map((item, idx) => ({
-      ...item,
-      id: `pur-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
-      productName: normalizeProductName(item.productName),
-      totalAmount:
-        item.totalAmount > 0 ? Math.round(item.totalAmount) : item.quantity * item.unitPrice,
-      createdAt: nowIso,
-    }));
+    const created: PurchaseRecord[] = items.map((item, idx) => {
+      const resolved = resolvePurchaseAmounts(item);
+      return {
+        ...item,
+        id: `pur-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+        productName: normalizeProductName(item.productName),
+        quantity: resolved.quantity,
+        unitPrice: resolved.unitPrice,
+        supplyAmount: resolved.supplyAmount,
+        vatAmount: resolved.vatAmount,
+        totalAmount: resolved.totalAmount,
+        vatIncluded: resolved.vatIncluded,
+        createdAt: nowIso,
+      };
+    });
 
     const priceLookup = new Map<string, number>();
     for (const c of created) {
@@ -1361,12 +1373,14 @@ export default function App() {
       }
     }
 
-    const updatedMachines: MachineConfig[] = [];
-    let activeBranchName = '';
+    const updatedMachinesToSync: Array<{ storeId: string; machine: MachineConfig }> = [];
 
-    updateAppState((prev) =>
-      mutateActiveBranch(prev, (branch) => {
-        activeBranchName = branch.name;
+    updateAppState((prev) => {
+      const allStores = getAllStores(prev);
+      const nextPurchases = [...prev.purchases, ...created];
+      const activeId = prev.activeStoreId || allStores[0]?.id || 'primary';
+
+      const nextStores: StoreBranch[] = allStores.map((branch) => {
         const nextMachines = branch.machines.map((m) => {
           let changed = false;
           const nextSlots = m.slots.map((s) => {
@@ -1380,7 +1394,7 @@ export default function App() {
           });
           if (changed) {
             const updated = { ...m, slots: nextSlots };
-            updatedMachines.push(updated);
+            updatedMachinesToSync.push({ storeId: branch.id, machine: updated });
             return updated;
           }
           return m;
@@ -1388,59 +1402,76 @@ export default function App() {
         return {
           ...branch,
           machines: nextMachines,
-          purchases: [...(branch.purchases ?? prev.purchases), ...created],
+          purchases: nextPurchases,
         };
-      })
-    );
+      });
+
+      const activeBranch =
+        nextStores.find((b) => b.id === activeId) ?? nextStores[0];
+
+      return {
+        ...prev,
+        stores: nextStores,
+        machines: activeBranch.machines,
+        purchases: nextPurchases,
+      };
+    });
 
     if (user) {
-      syncPurchasesBatch(user.uid, created, storeId);
-      for (const machine of updatedMachines) {
-        syncMachineDoc(user.uid, machine, storeId);
+      syncPurchasesBatch(user.uid, created);
+      for (const entry of updatedMachinesToSync) {
+        syncMachineDoc(user.uid, entry.machine, entry.storeId);
       }
     }
 
     showToast(
-      `${created.length}건의 사입 내역이 "${activeBranchName || state?.storeName || '현재 매장'}" 보관 재고에 등록되었습니다.`
+      `${created.length}건의 사입 내역이 공용 창고 보관 재고(부가세 포함 기준)에 등록되었습니다.`
     );
   };
 
   const handleDeletePurchase = (purchaseId: string) => {
-    const storeId = activeStoreIdRef.current;
-    updateAppState((prev) =>
-      mutateActiveBranch(prev, (branch) => ({
-        ...branch,
-        purchases: (branch.purchases ?? prev.purchases).filter((p) => p.id !== purchaseId),
-      }))
-    );
+    updateAppState((prev) => {
+      const nextPurchases = prev.purchases.filter((p) => p.id !== purchaseId);
+      const nextStores = getAllStores(prev).map((b) => ({
+        ...b,
+        purchases: nextPurchases,
+      }));
+      return {
+        ...prev,
+        stores: nextStores,
+        purchases: nextPurchases,
+      };
+    });
     if (user) {
-      deletePurchaseDoc(user.uid, purchaseId, storeId);
+      deletePurchaseDoc(user.uid, purchaseId);
     }
-    showToast('사입 내역을 삭제했습니다.');
+    showToast('공용 창고 사입 내역을 삭제했습니다.');
   };
 
   const handleDeleteInventoryProducts = (productNames: string[]) => {
-    const storeId = activeStoreIdRef.current;
     const targetKeys = new Set(
       productNames.map((n) => normalizeProductName(n).toLowerCase()).filter(Boolean)
     );
     if (targetKeys.size === 0) return;
 
     const deletedPurchaseIds: string[] = [];
-    const updatedMachines: MachineConfig[] = [];
-    const updatedLedgers: DailyRecord[] = [];
+    const updatedMachinesToSync: Array<{ storeId: string; machine: MachineConfig }> = [];
+    const updatedLedgersToSync: Array<{ storeId: string; record: DailyRecord }> = [];
 
-    updateAppState((prev) =>
-      mutateActiveBranch(prev, (branch) => {
-        const nextPurchases = (branch.purchases ?? prev.purchases).filter((p) => {
-          const key = normalizeProductName(p.productName).toLowerCase();
-          if (targetKeys.has(key)) {
-            deletedPurchaseIds.push(p.id);
-            return false;
-          }
-          return true;
-        });
+    updateAppState((prev) => {
+      const nextPurchases = prev.purchases.filter((p) => {
+        const key = normalizeProductName(p.productName).toLowerCase();
+        if (targetKeys.has(key)) {
+          deletedPurchaseIds.push(p.id);
+          return false;
+        }
+        return true;
+      });
 
+      const allStores = getAllStores(prev);
+      const activeId = prev.activeStoreId || allStores[0]?.id || 'primary';
+
+      const nextStores: StoreBranch[] = allStores.map((branch) => {
         const nextMachines = branch.machines.map((m) => {
           let machineChanged = false;
           const nextSlots = m.slots.map((s) => {
@@ -1460,7 +1491,7 @@ export default function App() {
           });
           if (machineChanged) {
             const updated = { ...m, slots: nextSlots };
-            updatedMachines.push(updated);
+            updatedMachinesToSync.push({ storeId: branch.id, machine: updated });
             return updated;
           }
           return m;
@@ -1474,7 +1505,7 @@ export default function App() {
           if (filteredLogs.length !== rec.supplyLogs.length) {
             const updatedRec = { ...rec, supplyLogs: filteredLogs };
             nextRecords[dateKey] = updatedRec;
-            updatedLedgers.push(updatedRec);
+            updatedLedgersToSync.push({ storeId: branch.id, record: updatedRec });
           } else {
             nextRecords[dateKey] = rec;
           }
@@ -1486,48 +1517,64 @@ export default function App() {
           purchases: nextPurchases,
           dailyRecords: nextRecords,
         };
-      })
-    );
+      });
+
+      const activeBranch =
+        nextStores.find((b) => b.id === activeId) ?? nextStores[0];
+
+      return {
+        ...prev,
+        stores: nextStores,
+        machines: activeBranch.machines,
+        purchases: nextPurchases,
+        dailyRecords: activeBranch.dailyRecords,
+      };
+    });
 
     if (user) {
-      deletePurchasesBatch(user.uid, deletedPurchaseIds, storeId);
-      for (const machine of updatedMachines) {
-        syncMachineDoc(user.uid, machine, storeId);
+      deletePurchasesBatch(user.uid, deletedPurchaseIds);
+      for (const entry of updatedMachinesToSync) {
+        syncMachineDoc(user.uid, entry.machine, entry.storeId);
       }
-      for (const record of updatedLedgers) {
-        syncDailyLedgerDoc(user.uid, record, storeId);
+      for (const entry of updatedLedgersToSync) {
+        syncDailyLedgerDoc(user.uid, entry.record, entry.storeId);
       }
     }
 
-    showToast(`선택한 ${targetKeys.size}개 제품 및 관련 재고 내역을 삭제했습니다.`);
+    showToast(`선택한 ${targetKeys.size}개 제품 및 관련 재고 내역을 전체 매장에서 삭제했습니다.`);
   };
 
   const handleEditInventoryProducts = (edits: InventoryProductEdit[]) => {
     if (edits.length === 0) return;
-    const storeId = activeStoreIdRef.current;
 
     const createdPurchases: PurchaseRecord[] = [];
     const updatedPurchasesMap = new Map<string, PurchaseRecord>();
     const deletedPurchaseIds = new Set<string>();
-    const updatedMachinesMap = new Map<number, MachineConfig>();
-    const updatedLedgersMap = new Map<string, DailyRecord>();
+    const updatedMachinesToSync = new Map<string, { storeId: string; machine: MachineConfig }>();
+    const updatedLedgersToSync = new Map<string, { storeId: string; record: DailyRecord }>();
 
-    updateAppState((prev) =>
-      mutateActiveBranch(prev, (branch) => {
-        let nextPurchases = [...(branch.purchases ?? prev.purchases)];
-        let nextMachines = [...branch.machines];
-        const nextRecords = { ...branch.dailyRecords };
+    updateAppState((prev) => {
+      const allStores = getAllStores(prev);
+      const activeId = prev.activeStoreId || allStores[0]?.id || 'primary';
+      let nextPurchases = [...prev.purchases];
 
-        for (const edit of edits) {
-          const origKey = normalizeProductName(edit.originalName).toLowerCase();
-          const nextName = normalizeProductName(edit.nextName);
-          if (!origKey || !nextName) continue;
-          const nextUnitPrice = Math.max(0, Math.round(Number(edit.unitPrice) || 0));
-          const targetWarehouseQty = Math.round(Number(edit.warehouseQty) || 0);
+      const workingStores = allStores.map((b) => ({
+        ...b,
+        machines: [...b.machines],
+        dailyRecords: { ...b.dailyRecords },
+      }));
 
-          // 1. Compute net supplied quantity for active store ONLY
-          let totalSuppliedQty = 0;
-          for (const rec of Object.values(nextRecords)) {
+      for (const edit of edits) {
+        const origKey = normalizeProductName(edit.originalName).toLowerCase();
+        const nextName = normalizeProductName(edit.nextName);
+        if (!origKey || !nextName) continue;
+        const nextUnitPrice = Math.max(0, Math.round(Number(edit.unitPrice) || 0));
+        const targetWarehouseQty = Math.round(Number(edit.warehouseQty) || 0);
+
+        // 1. Compute net supplied quantity across ALL stores (shared warehouse deductions)
+        let totalSuppliedQty = 0;
+        for (const branch of workingStores) {
+          for (const rec of Object.values(branch.dailyRecords)) {
             for (const log of rec.supplyLogs) {
               if (log.type === 'dispense') continue;
               if (normalizeProductName(log.productName).toLowerCase() === origKey) {
@@ -1536,77 +1583,105 @@ export default function App() {
               }
             }
           }
+        }
 
-          // 2. Rename & update price on matching purchases
-          const matchedPurchaseIds = new Set<string>();
-          let currentPurchasedQty = 0;
-          nextPurchases = nextPurchases.map((p) => {
-            if (normalizeProductName(p.productName).toLowerCase() !== origKey) return p;
-            matchedPurchaseIds.add(p.id);
-            currentPurchasedQty += Number(p.quantity) || 0;
-            const updated: PurchaseRecord = {
-              ...p,
-              productName: nextName,
-              unitPrice: nextUnitPrice,
-              totalAmount: (Number(p.quantity) || 0) * nextUnitPrice,
-            };
-            updatedPurchasesMap.set(updated.id, updated);
-            return updated;
-          });
+        // 2. Rename & update VAT-inclusive unitPrice on matching shared purchases
+        const matchedPurchaseIds = new Set<string>();
+        let currentPurchasedQty = 0;
+        nextPurchases = nextPurchases.map((p) => {
+          if (normalizeProductName(p.productName).toLowerCase() !== origKey) return p;
+          matchedPurchaseIds.add(p.id);
+          const qty = Number(p.quantity) || 0;
+          currentPurchasedQty += qty;
+          const prevResolved = resolvePurchaseAmounts(p);
+          const priceChanged = prevResolved.unitPrice !== nextUnitPrice;
+          const totalAmount = priceChanged ? qty * nextUnitPrice : prevResolved.totalAmount;
+          const supplyAmount = priceChanged
+            ? Math.round(totalAmount / 1.1)
+            : prevResolved.supplyAmount;
+          const vatAmount = priceChanged
+            ? Math.max(0, totalAmount - supplyAmount)
+            : prevResolved.vatAmount;
 
-          // 3. Adjust warehouse quantity if user changed it
-          const targetTotalPurchased = targetWarehouseQty + totalSuppliedQty;
-          const qtyDelta = targetTotalPurchased - currentPurchasedQty;
+          const updated: PurchaseRecord = {
+            ...p,
+            productName: nextName,
+            unitPrice: nextUnitPrice,
+            supplyAmount,
+            vatAmount,
+            totalAmount,
+            vatIncluded: priceChanged ? true : prevResolved.vatIncluded,
+          };
+          updatedPurchasesMap.set(updated.id, updated);
+          return updated;
+        });
 
-          if (qtyDelta > 0) {
-            const adjPurchase: PurchaseRecord = {
-              id: `pur-${Date.now()}-adj-${Math.random().toString(36).slice(2, 6)}`,
-              date: getTodayStr(),
-              productName: nextName,
-              quantity: qtyDelta,
-              unitPrice: nextUnitPrice,
-              totalAmount: qtyDelta * nextUnitPrice,
-              supplier: '재고 수정 보정',
-              source: 'manual',
-              memo: '재고 수량 수정 (+)',
-              createdAt: new Date().toISOString(),
-            };
-            nextPurchases.push(adjPurchase);
-            createdPurchases.push(adjPurchase);
-          } else if (qtyDelta < 0) {
-            let remainingToReduce = Math.abs(qtyDelta);
-            const sortedMatching = nextPurchases
-              .filter((p) => matchedPurchaseIds.has(p.id))
-              .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt));
+        // 3. Adjust shared warehouse quantity if user changed it
+        const targetTotalPurchased = targetWarehouseQty + totalSuppliedQty;
+        const qtyDelta = targetTotalPurchased - currentPurchasedQty;
 
-            for (const target of sortedMatching) {
-              if (remainingToReduce <= 0) break;
-              const qty = Math.max(0, Math.round(Number(target.quantity) || 0));
-              if (qty <= remainingToReduce) {
-                remainingToReduce -= qty;
-                deletedPurchaseIds.add(target.id);
-                updatedPurchasesMap.delete(target.id);
-                nextPurchases = nextPurchases.filter((p) => p.id !== target.id);
-              } else {
-                const reducedQty = qty - remainingToReduce;
-                remainingToReduce = 0;
-                nextPurchases = nextPurchases.map((p) => {
-                  if (p.id !== target.id) return p;
-                  const updated: PurchaseRecord = {
-                    ...p,
-                    quantity: reducedQty,
-                    unitPrice: nextUnitPrice,
-                    totalAmount: reducedQty * nextUnitPrice,
-                  };
-                  updatedPurchasesMap.set(updated.id, updated);
-                  return updated;
-                });
-              }
+        if (qtyDelta > 0) {
+          const adjTotal = qtyDelta * nextUnitPrice;
+          const adjSupply = Math.round(adjTotal / 1.1);
+          const adjVat = Math.max(0, adjTotal - adjSupply);
+          const adjPurchase: PurchaseRecord = {
+            id: `pur-${Date.now()}-adj-${Math.random().toString(36).slice(2, 6)}`,
+            date: getTodayStr(),
+            productName: nextName,
+            quantity: qtyDelta,
+            unitPrice: nextUnitPrice,
+            supplyAmount: adjSupply,
+            vatAmount: adjVat,
+            totalAmount: adjTotal,
+            vatIncluded: true,
+            supplier: '재고 수정 보정',
+            source: 'manual',
+            memo: '재고 수량 수정 (+)',
+            createdAt: new Date().toISOString(),
+          };
+          nextPurchases.push(adjPurchase);
+          createdPurchases.push(adjPurchase);
+        } else if (qtyDelta < 0) {
+          let remainingToReduce = Math.abs(qtyDelta);
+          const sortedMatching = nextPurchases
+            .filter((p) => matchedPurchaseIds.has(p.id))
+            .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt));
+
+          for (const target of sortedMatching) {
+            if (remainingToReduce <= 0) break;
+            const qty = Math.max(0, Math.round(Number(target.quantity) || 0));
+            if (qty <= remainingToReduce) {
+              remainingToReduce -= qty;
+              deletedPurchaseIds.add(target.id);
+              updatedPurchasesMap.delete(target.id);
+              nextPurchases = nextPurchases.filter((p) => p.id !== target.id);
+            } else {
+              const reducedQty = qty - remainingToReduce;
+              remainingToReduce = 0;
+              nextPurchases = nextPurchases.map((p) => {
+                if (p.id !== target.id) return p;
+                const reducedTotal = reducedQty * nextUnitPrice;
+                const reducedSupply = Math.round(reducedTotal / 1.1);
+                const reducedVat = Math.max(0, reducedTotal - reducedSupply);
+                const updated: PurchaseRecord = {
+                  ...p,
+                  quantity: reducedQty,
+                  unitPrice: nextUnitPrice,
+                  supplyAmount: reducedSupply,
+                  vatAmount: reducedVat,
+                  totalAmount: reducedTotal,
+                  vatIncluded: true,
+                };
+                updatedPurchasesMap.set(updated.id, updated);
+                return updated;
+              });
             }
           }
+        }
 
-          // 4. Rename & update unitPrice across active store's machine slots and supply logs
-          nextMachines = nextMachines.map((m) => {
+        // 4. Rename & update unitPrice across ALL stores' machine slots and supply logs
+        for (const branch of workingStores) {
+          branch.machines = branch.machines.map((m) => {
             let changed = false;
             const nextSlots = m.slots.map((s) => {
               if (normalizeProductName(s.productName).toLowerCase() !== origKey) return s;
@@ -1620,13 +1695,16 @@ export default function App() {
             });
             if (changed) {
               const updated = { ...m, slots: nextSlots };
-              updatedMachinesMap.set(updated.id, updated);
+              updatedMachinesToSync.set(`${branch.id}::${updated.id}`, {
+                storeId: branch.id,
+                machine: updated,
+              });
               return updated;
             }
             return m;
           });
 
-          for (const [dateKey, rec] of Object.entries(nextRecords)) {
+          for (const [dateKey, rec] of Object.entries(branch.dailyRecords)) {
             let logChanged = false;
             const nextLogs = rec.supplyLogs.map((l) => {
               if (normalizeProductName(l.productName).toLowerCase() !== origKey) return l;
@@ -1641,36 +1719,47 @@ export default function App() {
             });
             if (logChanged) {
               const updatedRec = { ...rec, supplyLogs: nextLogs };
-              nextRecords[dateKey] = updatedRec;
-              updatedLedgersMap.set(dateKey, updatedRec);
+              branch.dailyRecords[dateKey] = updatedRec;
+              updatedLedgersToSync.set(`${branch.id}::${dateKey}`, {
+                storeId: branch.id,
+                record: updatedRec,
+              });
             }
           }
         }
+      }
 
-        return {
-          ...branch,
-          machines: nextMachines,
-          purchases: nextPurchases,
-          dailyRecords: nextRecords,
-        };
-      })
-    );
+      const nextStores: StoreBranch[] = workingStores.map((b) => ({
+        ...b,
+        purchases: nextPurchases,
+      }));
+      const activeBranch =
+        nextStores.find((b) => b.id === activeId) ?? nextStores[0];
+
+      return {
+        ...prev,
+        stores: nextStores,
+        machines: activeBranch.machines,
+        purchases: nextPurchases,
+        dailyRecords: activeBranch.dailyRecords,
+      };
+    });
 
     if (user) {
       if (createdPurchases.length > 0) {
-        syncPurchasesBatch(user.uid, createdPurchases, storeId);
+        syncPurchasesBatch(user.uid, createdPurchases);
       }
       if (updatedPurchasesMap.size > 0) {
-        updatePurchasesBatch(user.uid, Array.from(updatedPurchasesMap.values()), storeId);
+        updatePurchasesBatch(user.uid, Array.from(updatedPurchasesMap.values()));
       }
       if (deletedPurchaseIds.size > 0) {
-        deletePurchasesBatch(user.uid, Array.from(deletedPurchaseIds), storeId);
+        deletePurchasesBatch(user.uid, Array.from(deletedPurchaseIds));
       }
-      for (const machine of updatedMachinesMap.values()) {
-        syncMachineDoc(user.uid, machine, storeId);
+      for (const entry of updatedMachinesToSync.values()) {
+        syncMachineDoc(user.uid, entry.machine, entry.storeId);
       }
-      for (const record of updatedLedgersMap.values()) {
-        syncDailyLedgerDoc(user.uid, record, storeId);
+      for (const entry of updatedLedgersToSync.values()) {
+        syncDailyLedgerDoc(user.uid, entry.record, entry.storeId);
       }
     }
 

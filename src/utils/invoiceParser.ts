@@ -1,4 +1,4 @@
-import type { ScannedInvoiceItem } from '../types.ts';
+import type { InvoiceTaxMode, ScannedInvoiceItem, ScannedInvoiceResult } from '../types.ts';
 
 const EXACT_EXCLUDED_LABELS = new Set([
   '합계',
@@ -15,7 +15,11 @@ const EXACT_EXCLUDED_LABELS = new Set([
   '받을금액',
   '결제금액',
   '총결제금액',
+  '총결제',
   '청구금액',
+  '청구액',
+  '면세물품가액',
+  '과세물품가액',
   '카드',
   '신용카드',
   '체크카드',
@@ -33,7 +37,18 @@ const EXACT_EXCLUDED_LABELS = new Set([
   '입금액',
   '할인',
   '할인금액',
+  '할인액',
   '에누리',
+  '무료배송',
+  '배송비',
+  '택배비',
+  '운송비',
+  '운임',
+  '운임비',
+  '포장비',
+  '선불택배',
+  '착불',
+  '수수료',
 ]);
 
 export function sanitizeIsoDate(rawDate: unknown, fallbackDate: string): string {
@@ -107,7 +122,7 @@ export function isExcludedSummaryRow(productName: string): boolean {
     return true;
   }
 
-  // Match summary/payment labels with trailing annotations (e.g. "부가세(10%)", "카드(일시불)", "합계 금액")
+  // Match summary/payment/delivery labels with annotations (e.g. "무료배송(조건부)", "배송비 별도", "부가세(10%)")
   const prefixExcluded = [
     '합계',
     '실물합계',
@@ -122,11 +137,25 @@ export function isExcludedSummaryRow(productName: string): boolean {
     '신용카드',
     '체크카드',
     '현금결제',
+    '무료배송',
+    '배송비',
+    '택배비',
+    '운송비',
+    '운임',
+    '포장비',
   ];
   for (const prefix of prefixExcluded) {
     if (compact.startsWith(prefix)) {
       return true;
     }
+  }
+
+  if (
+    /(무료배송|배송비|택배비|운송비|운임비|선불택배|착불배송|포장비|결제수수료)/.test(
+      compact
+    )
+  ) {
+    return true;
   }
 
   if (/^카드(승인|금액|취소|매출)?$/.test(compact) || /^현금(승인|금액|지불)?$/.test(compact)) {
@@ -160,11 +189,14 @@ function sanitizeSupplierName(raw: unknown): string {
   return clean;
 }
 
-export interface ParsedInvoicePayload {
-  supplier: string;
-  date: string;
-  items: ScannedInvoiceItem[];
+function normalizeTaxMode(raw: unknown): InvoiceTaxMode {
+  if (raw === 'vat-excluded' || raw === 'vat-included') {
+    return raw;
+  }
+  return 'unknown';
 }
+
+export type ParsedInvoicePayload = ScannedInvoiceResult;
 
 export function parseInvoicePayload(
   rawText: string,
@@ -177,7 +209,7 @@ export function parseInvoicePayload(
   const cleaned = stripMarkdownFences(rawText);
   let parsedData: unknown = null;
 
-  // 1. Try direct JSON.parse first (prevents '[' inside supplier/product strings from breaking slice)
+  // 1. Try direct JSON.parse first
   try {
     parsedData = JSON.parse(cleaned);
   } catch {
@@ -215,6 +247,10 @@ export function parseInvoicePayload(
 
   let supplier = '';
   let rawDate: unknown = '';
+  let statedTotalAmount: number | null = null;
+  let statedSupplyTotal: number | null = null;
+  let statedVatTotal: number | null = null;
+  let rawTaxMode: InvoiceTaxMode = 'unknown';
   let rows: unknown[] | null = null;
 
   if (Array.isArray(parsedData)) {
@@ -225,6 +261,21 @@ export function parseInvoicePayload(
       obj.supplier ?? obj.vendor ?? obj.company ?? obj.storeName ?? obj.거래처 ?? obj.상호
     );
     rawDate = obj.date ?? obj.issueDate ?? obj.transactionDate ?? obj.작성일자 ?? obj.거래일자;
+
+    const totalNum = normalizeNumericField(
+      obj.statedTotalAmount ?? obj.totalAmount ?? obj.grandTotal ?? obj.합계금액 ?? obj.총금액
+    );
+    statedTotalAmount = totalNum !== null && totalNum > 0 ? Math.round(totalNum) : null;
+
+    const supplyNum = normalizeNumericField(
+      obj.statedSupplyTotal ?? obj.supplyTotal ?? obj.공급가액합계
+    );
+    statedSupplyTotal = supplyNum !== null && supplyNum > 0 ? Math.round(supplyNum) : null;
+
+    const vatNum = normalizeNumericField(obj.statedVatTotal ?? obj.vatTotal ?? obj.부가세합계);
+    statedVatTotal = vatNum !== null && vatNum > 0 ? Math.round(vatNum) : null;
+
+    rawTaxMode = normalizeTaxMode(obj.taxMode);
 
     if (Array.isArray(obj.items)) {
       rows = obj.items;
@@ -245,7 +296,17 @@ export function parseInvoicePayload(
     );
   }
 
-  const sanitized: ScannedInvoiceItem[] = [];
+  interface RawExtractedRow {
+    productName: string;
+    quantity: number;
+    rawUnit: number | null;
+    rawSupply: number | null;
+    rawVat: number | null;
+    rawTotal: number | null;
+    priceIncludesVat?: boolean;
+  }
+
+  const rawRows: RawExtractedRow[] = [];
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
@@ -279,37 +340,194 @@ export function parseInvoicePayload(
     const parsedUnit = normalizeNumericField(
       record.unitPrice ?? record.price ?? record.단가
     );
-    let unitPrice: number | null =
-      parsedUnit !== null && parsedUnit > 0 ? Math.round(parsedUnit) : null;
+    const rawUnit = parsedUnit !== null && parsedUnit > 0 ? Math.round(parsedUnit) : null;
+
+    const parsedSupply = normalizeNumericField(
+      record.supplyAmount ?? record.supplyPrice ?? record.공급가액 ?? record.공급가
+    );
+    const rawSupply =
+      parsedSupply !== null && parsedSupply > 0 ? Math.round(parsedSupply) : null;
+
+    const parsedVat = normalizeNumericField(
+      record.vatAmount ?? record.vat ?? record.taxAmount ?? record.부가세 ?? record.세액
+    );
+    const rawVat = parsedVat !== null && parsedVat > 0 ? Math.round(parsedVat) : null;
 
     const parsedTotal = normalizeNumericField(
       record.totalPrice ??
         record.totalAmount ??
         record.amount ??
         record.금액 ??
-        record.공급가액 ??
         record.합계금액
     );
-    let totalPrice: number | null =
-      parsedTotal !== null && parsedTotal > 0 ? Math.round(parsedTotal) : null;
+    const rawTotal = parsedTotal !== null && parsedTotal > 0 ? Math.round(parsedTotal) : null;
 
-    if (unitPrice === null && totalPrice !== null && quantity > 0) {
-      unitPrice = Math.round(totalPrice / quantity);
-    } else if (totalPrice === null && unitPrice !== null && quantity > 0) {
-      totalPrice = Math.round(quantity * unitPrice);
-    }
+    const priceIncludesVat =
+      typeof record.priceIncludesVat === 'boolean' ? record.priceIncludesVat : undefined;
 
-    sanitized.push({
+    rawRows.push({
       productName,
       quantity,
-      unitPrice,
-      totalPrice,
+      rawUnit,
+      rawSupply,
+      rawVat,
+      rawTotal,
+      priceIncludesVat,
     });
   }
+
+  // Reconcile document-level tax mode without double-taxing
+  const hasExplicitRowVat = rawRows.some(
+    (r) => r.rawSupply !== null && r.rawSupply > 0 && r.rawVat !== null && r.rawVat > 0
+  );
+  const sumRawLines = rawRows.reduce((acc, r) => {
+    const lineVal =
+      r.rawSupply ??
+      r.rawTotal ??
+      (r.rawUnit !== null && r.quantity > 0 ? r.rawUnit * r.quantity : 0);
+    return acc + (lineVal || 0);
+  }, 0);
+
+  let resolvedTaxMode: InvoiceTaxMode = rawTaxMode;
+  if (hasExplicitRowVat) {
+    resolvedTaxMode = 'vat-excluded';
+  } else if (statedVatTotal !== null && statedVatTotal > 0 && sumRawLines > 0) {
+    if (
+      statedSupplyTotal !== null &&
+      statedSupplyTotal > 0 &&
+      Math.abs(sumRawLines - statedSupplyTotal) <= Math.max(150, statedSupplyTotal * 0.03)
+    ) {
+      resolvedTaxMode = 'vat-excluded';
+    } else if (
+      statedTotalAmount !== null &&
+      statedTotalAmount > 0 &&
+      Math.abs(sumRawLines * 1.1 - statedTotalAmount) <= Math.max(250, statedTotalAmount * 0.03)
+    ) {
+      resolvedTaxMode = 'vat-excluded';
+    } else if (
+      statedTotalAmount !== null &&
+      statedTotalAmount > 0 &&
+      Math.abs(sumRawLines - statedTotalAmount) <= Math.max(250, statedTotalAmount * 0.03)
+    ) {
+      resolvedTaxMode = 'vat-included';
+    } else if (resolvedTaxMode === 'unknown') {
+      resolvedTaxMode = 'vat-excluded';
+    }
+  } else if (statedTotalAmount !== null && statedTotalAmount > 0 && sumRawLines > 0) {
+    if (Math.abs(sumRawLines * 1.1 - statedTotalAmount) <= Math.max(250, statedTotalAmount * 0.03)) {
+      resolvedTaxMode = 'vat-excluded';
+    } else if (
+      Math.abs(sumRawLines - statedTotalAmount) <= Math.max(250, statedTotalAmount * 0.03)
+    ) {
+      resolvedTaxMode = 'vat-included';
+    }
+  }
+
+  const sanitized: ScannedInvoiceItem[] = rawRows.map((r) => {
+    let supplyAmount: number | null = null;
+    let vatAmount: number | null = null;
+    let totalPrice: number | null = null;
+    let unitPrice: number | null = null;
+    let rawUnitPrice: number | null = r.rawUnit;
+    let rawTotalAmount: number | null = null;
+
+    if (r.rawSupply !== null && r.rawVat !== null) {
+      // Explicit separated supplyAmount & vatAmount on row
+      supplyAmount = r.rawSupply;
+      vatAmount = r.rawVat;
+      totalPrice = supplyAmount + vatAmount;
+      unitPrice =
+        r.quantity > 0
+          ? Math.round(totalPrice / r.quantity)
+          : r.rawUnit !== null
+            ? Math.round(r.rawUnit * 1.1)
+            : null;
+      rawUnitPrice =
+        r.rawUnit !== null
+          ? r.rawUnit
+          : r.quantity > 0
+            ? Math.round(supplyAmount / r.quantity)
+            : null;
+      rawTotalAmount = supplyAmount;
+    } else if (
+      r.priceIncludesVat === false ||
+      (resolvedTaxMode === 'vat-excluded' && r.priceIncludesVat !== true)
+    ) {
+      // Check if rawTotal already equals rawSupply * 1.1
+      if (
+        r.rawSupply !== null &&
+        r.rawTotal !== null &&
+        Math.abs(r.rawTotal - Math.round(r.rawSupply * 1.1)) <= Math.max(20, r.rawSupply * 0.02)
+      ) {
+        supplyAmount = r.rawSupply;
+        totalPrice = r.rawTotal;
+        vatAmount = Math.max(0, totalPrice - supplyAmount);
+        rawTotalAmount = supplyAmount;
+      } else {
+        const netLine =
+          r.rawSupply ??
+          r.rawTotal ??
+          (r.rawUnit !== null && r.quantity > 0 ? r.quantity * r.rawUnit : null);
+        if (netLine !== null) {
+          supplyAmount = netLine;
+          vatAmount = r.rawVat !== null ? r.rawVat : Math.round(supplyAmount * 0.1);
+          totalPrice = supplyAmount + vatAmount;
+          rawTotalAmount = supplyAmount;
+        }
+      }
+      unitPrice =
+        r.quantity > 0 && totalPrice !== null
+          ? Math.round(totalPrice / r.quantity)
+          : r.rawUnit !== null
+            ? Math.round(r.rawUnit * 1.1)
+            : null;
+      rawUnitPrice =
+        r.rawUnit !== null
+          ? r.rawUnit
+          : r.quantity > 0 && supplyAmount !== null
+            ? Math.round(supplyAmount / r.quantity)
+            : null;
+    } else {
+      // VAT-included or unknown (treat extracted total as VAT-inclusive without adding 10%)
+      totalPrice =
+        r.rawTotal ??
+        (r.rawUnit !== null && r.quantity > 0 ? r.quantity * r.rawUnit : null) ??
+        (r.rawSupply !== null ? r.rawSupply + (r.rawVat ?? 0) : null);
+      if (totalPrice !== null) {
+        supplyAmount = Math.round(totalPrice / 1.1);
+        vatAmount = Math.max(0, totalPrice - supplyAmount);
+      }
+      unitPrice =
+        r.quantity > 0 && totalPrice !== null
+          ? Math.round(totalPrice / r.quantity)
+          : r.rawUnit !== null
+            ? r.rawUnit
+            : null;
+      rawUnitPrice = r.rawUnit !== null ? r.rawUnit : unitPrice;
+      rawTotalAmount = totalPrice;
+    }
+
+    return {
+      productName: r.productName,
+      quantity: r.quantity,
+      unitPrice,
+      totalPrice,
+      supplyAmount,
+      vatAmount,
+      priceIncludesVat:
+        r.priceIncludesVat ?? (resolvedTaxMode === 'vat-included' ? true : false),
+      rawUnitPrice,
+      rawTotalAmount,
+    };
+  });
 
   return {
     supplier,
     date: sanitizeIsoDate(rawDate, defaultDate),
+    statedTotalAmount,
+    statedSupplyTotal,
+    statedVatTotal,
+    taxMode: resolvedTaxMode,
     items: sanitized,
   };
 }

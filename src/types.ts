@@ -27,8 +27,11 @@ export interface PurchaseRecord {
   date: string; // YYYY-MM-DD
   productName: string;
   quantity: number;
-  unitPrice: number;
-  totalAmount: number;
+  unitPrice: number; // VAT 포함 실단가 (원)
+  supplyAmount?: number; // 공급가액 (원)
+  vatAmount?: number; // 부가세 VAT (원)
+  totalAmount: number; // 총 사입액 = 실지출액 (공급가액 + 부가세)
+  vatIncluded?: boolean; // 입력 시 부가세 포함 기준 여부
   supplier: string;
   source: 'manual' | 'invoice-scan';
   memo?: string;
@@ -65,9 +68,9 @@ export interface StoreBranch {
 export interface AppState {
   storeName: string; // active store display name
   activeStoreId?: string; // active store id (defaults to 'primary')
-  stores?: StoreBranch[]; // all registered stores (each isolated with its own purchases/machines/dailyRecords)
+  stores?: StoreBranch[]; // all registered stores (machines/dailyRecords per store; shared warehouse purchases)
   machines: MachineConfig[]; // active store's machines
-  purchases: PurchaseRecord[]; // active store's purchases
+  purchases: PurchaseRecord[]; // shared warehouse purchases across all stores
   dailyRecords: Record<string, DailyRecord>; // active store's dailyRecords
 }
 
@@ -146,16 +149,27 @@ export interface ReplenishmentAlert {
   unitPrice: number;
 }
 
+export type InvoiceTaxMode = 'vat-excluded' | 'vat-included' | 'unknown';
+
 export interface ScannedInvoiceItem {
   productName: string;
   quantity: number;
-  unitPrice: number | null;
-  totalPrice: number | null;
+  unitPrice: number | null; // VAT 포함 실단가
+  totalPrice: number | null; // VAT 포함 실지출액 (supplyAmount + vatAmount)
+  supplyAmount?: number | null; // 공급가액
+  vatAmount?: number | null; // 부가세(VAT)
+  priceIncludesVat?: boolean;
+  rawUnitPrice?: number | null; // 명세서 표기 원 단가 (토글 재계산용)
+  rawTotalAmount?: number | null; // 명세서 표기 원 합계 (토글 재계산용)
 }
 
 export interface ScannedInvoiceResult {
   supplier: string;
   date: string;
+  statedTotalAmount?: number | null;
+  statedSupplyTotal?: number | null;
+  statedVatTotal?: number | null;
+  taxMode?: InvoiceTaxMode;
   items: ScannedInvoiceItem[];
 }
 

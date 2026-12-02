@@ -76,7 +76,7 @@
     },
     "Purchase": {
       "title": "Purchase",
-      "description": "Inventory purchase record from manual entry or invoice scan.",
+      "description": "Shared warehouse inventory purchase record from manual entry or invoice scan.",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -105,11 +105,23 @@
         },
         "unitPrice": {
           "type": "integer",
-          "description": "Unit purchase price in KRW."
+          "description": "VAT-inclusive actual per-unit purchase price in KRW."
+        },
+        "supplyAmount": {
+          "type": "integer",
+          "description": "Pre-VAT supply amount in KRW."
+        },
+        "vatAmount": {
+          "type": "integer",
+          "description": "Value-added tax (VAT) amount in KRW."
         },
         "totalAmount": {
           "type": "integer",
-          "description": "Total purchase amount in KRW."
+          "description": "Total actual purchase outlay (supplyAmount + vatAmount) in KRW."
+        },
+        "vatIncluded": {
+          "type": "boolean",
+          "description": "Whether the original entry price already included VAT."
         },
         "supplier": {
           "type": "string",
@@ -140,7 +152,10 @@
         "productName",
         "quantity",
         "unitPrice",
+        "supplyAmount",
+        "vatAmount",
         "totalAmount",
+        "vatIncluded",
         "supplier",
         "source",
         "memo",
@@ -200,7 +215,7 @@
     },
     "/stores/{storeId}/purchases/{purchaseId}": {
       "schema": { "$ref": "#/entities/Purchase" },
-      "description": "Store-isolated inventory purchase entries (manual or scanned invoices) stored per store branch."
+      "description": "Shared warehouse inventory purchase entries stored canonically under the primary store (stores/{uid}/purchases) and aggregated across all stores."
     },
     "/stores/{storeId}/dailyLedgers/{dateId}": {
       "schema": { "$ref": "#/entities/DailyLedger" },

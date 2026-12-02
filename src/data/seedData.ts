@@ -132,7 +132,7 @@ export function createInitialSeedState(): AppState {
     return { id, name, active, type, slots };
   });
 
-  const purchases = [
+  const rawPurchases = [
     {
       id: 'pur-101',
       date: '2026-11-02',
@@ -332,6 +332,17 @@ export function createInitialSeedState(): AppState {
       createdAt: '2026-11-17T11:20:00Z',
     },
   ];
+
+  const purchases = rawPurchases.map((p) => {
+    const supplyAmount = Math.round(p.totalAmount / 1.1);
+    const vatAmount = p.totalAmount - supplyAmount;
+    return {
+      ...p,
+      supplyAmount,
+      vatAmount,
+      vatIncluded: true,
+    };
+  });
 
   const dailyRecords: AppState['dailyRecords'] = {
     '2026-11-03': {

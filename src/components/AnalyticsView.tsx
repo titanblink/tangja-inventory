@@ -678,7 +678,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                   <th className="py-2.5 px-3 text-left font-medium">제품명</th>
                   <th className="py-2.5 px-3 text-right font-medium">현재 / 적정</th>
                   <th className="py-2.5 px-3 text-right font-medium">필요 보충</th>
-                  <th className="py-2.5 px-3 text-right font-medium">보관 재고 (창고)</th>
+                  <th className="py-2.5 px-3 text-right font-medium">공용 창고 재고</th>
                   <th className="py-2.5 px-4 text-right font-medium">원클릭 보충</th>
                 </tr>
               </thead>

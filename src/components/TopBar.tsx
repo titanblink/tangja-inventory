@@ -140,7 +140,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                     매장 선택 · 이름 수정
                   </p>
                   <p className="text-[11px] text-slate-500 mt-0.5">
-                    매장별로 보관 재고·공급·제품교환·일일 결산·월별 집계가 완전히 분리 저장됩니다.
+                    사입·창고 보관 재고는 전 매장이 공용으로 공유하며, 매장별로 기계·투입·배출·일일 결산·월별 집계가 분리 저장됩니다.
                   </p>
                 </div>
 

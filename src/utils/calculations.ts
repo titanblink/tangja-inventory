@@ -8,6 +8,7 @@ import type {
   MachineSlot,
   MachineType,
   ProductInventorySummary,
+  PurchaseRecord,
   ReplenishmentAlert,
   StoreBranch,
 } from '../types.ts';
@@ -172,7 +173,85 @@ export function getSlotLiveMetrics(slot: MachineSlot, activeDate: string) {
   };
 }
 
+export function resolvePurchaseAmounts(
+  p: Pick<
+    PurchaseRecord,
+    'quantity' | 'unitPrice' | 'totalAmount' | 'supplyAmount' | 'vatAmount' | 'vatIncluded'
+  >
+): {
+  quantity: number;
+  unitPrice: number; // VAT 포함 실단가
+  supplyAmount: number;
+  vatAmount: number;
+  totalAmount: number; // 공급가액 + 부가세
+  perUnitSupply: number;
+  perUnitVat: number;
+  vatIncluded: boolean;
+} {
+  const quantity = Math.max(0, Math.round(Number(p.quantity) || 0));
+  const storedUnitPrice = Math.max(0, Math.round(Number(p.unitPrice) || 0));
+  const storedTotal = Math.max(0, Math.round(Number(p.totalAmount) || 0));
+  const hasExplicitBreakdown =
+    typeof p.supplyAmount === 'number' &&
+    Number.isFinite(p.supplyAmount) &&
+    p.supplyAmount >= 0 &&
+    typeof p.vatAmount === 'number' &&
+    Number.isFinite(p.vatAmount) &&
+    p.vatAmount >= 0;
+
+  let supplyAmount: number;
+  let vatAmount: number;
+  let totalAmount: number;
+
+  if (hasExplicitBreakdown) {
+    supplyAmount = Math.round(p.supplyAmount!);
+    vatAmount = Math.round(p.vatAmount!);
+    totalAmount = storedTotal > 0 ? storedTotal : supplyAmount + vatAmount;
+    if (supplyAmount + vatAmount !== totalAmount && supplyAmount <= totalAmount) {
+      vatAmount = totalAmount - supplyAmount;
+    }
+  } else {
+    totalAmount = storedTotal > 0 ? storedTotal : quantity * storedUnitPrice;
+    supplyAmount = Math.round(totalAmount / 1.1);
+    vatAmount = Math.max(0, totalAmount - supplyAmount);
+  }
+
+  const unitPrice =
+    quantity > 0 ? Math.round(totalAmount / quantity) : storedUnitPrice;
+  const perUnitSupply =
+    quantity > 0 ? Math.round(supplyAmount / quantity) : Math.round(unitPrice / 1.1);
+  const perUnitVat = Math.max(0, unitPrice - perUnitSupply);
+
+  return {
+    quantity,
+    unitPrice,
+    supplyAmount,
+    vatAmount,
+    totalAmount,
+    perUnitSupply,
+    perUnitVat,
+    vatIncluded: p.vatIncluded ?? true,
+  };
+}
+
+function mergeSharedPurchases(
+  ...lists: Array<PurchaseRecord[] | undefined>
+): PurchaseRecord[] {
+  const dedup = new Map<string, PurchaseRecord>();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const p of list) {
+      if (!p || !p.id) continue;
+      if (!dedup.has(p.id)) {
+        dedup.set(p.id, p);
+      }
+    }
+  }
+  return Array.from(dedup.values());
+}
+
 export function getAllStores(state: AppState): StoreBranch[] {
+  const sharedPurchases = Array.isArray(state.purchases) ? state.purchases : [];
   if (Array.isArray(state.stores) && state.stores.length > 0) {
     const activeId = state.activeStoreId || state.stores[0].id;
     return state.stores.map((s) =>
@@ -181,12 +260,12 @@ export function getAllStores(state: AppState): StoreBranch[] {
             ...s,
             name: state.storeName || s.name,
             machines: state.machines,
-            purchases: Array.isArray(state.purchases) ? state.purchases : s.purchases ?? [],
+            purchases: sharedPurchases,
             dailyRecords: state.dailyRecords,
           }
         : {
             ...s,
-            purchases: Array.isArray(s.purchases) ? s.purchases : [],
+            purchases: sharedPurchases,
           }
     );
   }
@@ -195,7 +274,7 @@ export function getAllStores(state: AppState): StoreBranch[] {
       id: state.activeStoreId || 'primary',
       name: state.storeName || '1호점',
       machines: state.machines || [],
-      purchases: Array.isArray(state.purchases) ? state.purchases : [],
+      purchases: sharedPurchases,
       dailyRecords: state.dailyRecords || {},
     },
   ];
@@ -203,15 +282,15 @@ export function getAllStores(state: AppState): StoreBranch[] {
 
 export function normalizeAppState(raw: AppState, preferredStoreId?: string): AppState {
   const legacyPurchases = Array.isArray(raw.purchases) ? raw.purchases : [];
+  const branchPurchaseLists = Array.isArray(raw.stores)
+    ? raw.stores.map((s) => s.purchases)
+    : [];
+  const sharedPurchases = mergeSharedPurchases(legacyPurchases, ...branchPurchaseLists);
+
   const existingStores: StoreBranch[] =
     Array.isArray(raw.stores) && raw.stores.length > 0
       ? raw.stores.map((s, idx) => {
           const storeId = s.id || (idx === 0 ? 'primary' : `store_${idx}`);
-          const branchPurchases = Array.isArray(s.purchases)
-            ? s.purchases
-            : storeId === 'primary' || idx === 0
-              ? legacyPurchases
-              : [];
           return {
             id: storeId,
             name: (s.name || '1호점').trim() || '1호점',
@@ -219,7 +298,7 @@ export function normalizeAppState(raw: AppState, preferredStoreId?: string): App
               ...m,
               name: normalizeMachineName(m.id, m.name),
             })),
-            purchases: branchPurchases,
+            purchases: sharedPurchases,
             dailyRecords: s.dailyRecords && typeof s.dailyRecords === 'object' ? s.dailyRecords : {},
           };
         })
@@ -231,7 +310,7 @@ export function normalizeAppState(raw: AppState, preferredStoreId?: string): App
               ...m,
               name: normalizeMachineName(m.id, m.name),
             })),
-            purchases: legacyPurchases,
+            purchases: sharedPurchases,
             dailyRecords:
               raw.dailyRecords && typeof raw.dailyRecords === 'object' ? raw.dailyRecords : {},
           },
@@ -246,7 +325,7 @@ export function normalizeAppState(raw: AppState, preferredStoreId?: string): App
     activeStoreId: active.id,
     stores: existingStores,
     machines: active.machines,
-    purchases: active.purchases ?? [],
+    purchases: sharedPurchases,
     dailyRecords: active.dailyRecords,
   };
 }
@@ -288,7 +367,7 @@ export function zeroOutAppStateRecords(raw: AppState, preferredStoreId?: string)
 }
 
 /**
- * Finds the unit price for a given product name from the active store's purchase records.
+ * Finds the VAT-inclusive unit price for a given product name from the shared warehouse purchase records.
  * Prioritizes the most recent purchase date's unit price.
  */
 export function lookupProductUnitPrice(
@@ -303,14 +382,23 @@ export function lookupProductUnitPrice(
     .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt));
 
   if (matching.length > 0) {
-    return matching[0].unitPrice;
+    return resolvePurchaseAmounts(matching[0]).unitPrice;
   }
 
-  // Fallback: check active store's existing machine slots that have a non-zero price
+  // Fallback: check active store's and other stores' existing machine slots that have a non-zero price
   for (const m of state.machines) {
     for (const s of m.slots) {
       if (normalizeProductName(s.productName).toLowerCase() === key && s.unitPrice > 0) {
         return s.unitPrice;
+      }
+    }
+  }
+  for (const branch of getAllStores(state)) {
+    for (const m of branch.machines) {
+      for (const s of m.slots) {
+        if (normalizeProductName(s.productName).toLowerCase() === key && s.unitPrice > 0) {
+          return s.unitPrice;
+        }
       }
     }
   }
@@ -323,10 +411,12 @@ export function getKnownProductNames(state: AppState): string[] {
     const n = normalizeProductName(p.productName);
     if (n) set.add(n);
   }
-  for (const m of state.machines) {
-    for (const s of m.slots) {
-      const n = normalizeProductName(s.productName);
-      if (n) set.add(n);
+  for (const branch of getAllStores(state)) {
+    for (const m of branch.machines) {
+      for (const s of m.slots) {
+        const n = normalizeProductName(s.productName);
+        if (n) set.add(n);
+      }
     }
   }
   return Array.from(set).sort((a, b) => a.localeCompare(b, 'ko'));
@@ -545,28 +635,32 @@ export function computeInventorySummaries(state: AppState): {
     return item;
   };
 
-  // 1. Purchases
+  // 1. Shared Warehouse Purchases (VAT-inclusive 실지출 기준)
   const sortedPurchases = [...state.purchases].sort(
     (a, b) => a.date.localeCompare(b.date) || a.createdAt.localeCompare(b.createdAt)
   );
   for (const p of sortedPurchases) {
     if (!p.productName.trim()) continue;
     const acc = ensure(p.productName);
-    acc.totalPurchasedQty += Number(p.quantity) || 0;
-    acc.totalPurchasedAmount += Number(p.totalAmount) || 0;
-    acc.latestUnitPrice = Number(p.unitPrice) || acc.latestUnitPrice;
+    const resolved = resolvePurchaseAmounts(p);
+    acc.totalPurchasedQty += resolved.quantity;
+    acc.totalPurchasedAmount += resolved.totalAmount;
+    acc.latestUnitPrice = resolved.unitPrice || acc.latestUnitPrice;
     acc.latestDate = p.date;
   }
 
-  // 2. Daily supply/return logs for the ACTIVE store only
-  for (const rec of Object.values(state.dailyRecords)) {
-    for (const log of rec.supplyLogs) {
-      if (!log.productName.trim() || log.type === 'dispense') continue;
-      const acc = ensure(log.productName);
-      const sign = log.type === 'return' ? -1 : 1;
-      acc.totalSuppliedQty += sign * (Number(log.quantity) || 0);
-      if (acc.latestUnitPrice === 0 && log.unitPrice > 0) {
-        acc.latestUnitPrice = log.unitPrice;
+  // 2. Daily supply/return logs across ALL stores (shared warehouse stock deductions)
+  const allStores = getAllStores(state);
+  for (const branch of allStores) {
+    for (const rec of Object.values(branch.dailyRecords || {})) {
+      for (const log of rec.supplyLogs || []) {
+        if (!log.productName.trim() || log.type === 'dispense') continue;
+        const acc = ensure(log.productName);
+        const sign = log.type === 'return' ? -1 : 1;
+        acc.totalSuppliedQty += sign * (Number(log.quantity) || 0);
+        if (acc.latestUnitPrice === 0 && log.unitPrice > 0) {
+          acc.latestUnitPrice = log.unitPrice;
+        }
       }
     }
   }

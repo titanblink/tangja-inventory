@@ -72,16 +72,26 @@ export async function scanInvoiceOnServer({
 필드:
 - supplier: 상단 '공급자(판매처)' 칸의 상호명·거래처명 (예: 제이월드, 해피토이. '공급받는자' 제외, 없으면 "")
 - date: 발행일·거래일자 YYYY-MM-DD (없으면 "")
-- items: 표 첫 줄부터 마지막 줄까지 누락 없이 모든 품목 행 배열
-  - productName: 제품명 (규격/입수 포함 가능, 합계/부가세/결제 행 제외)
+- statedTotalAmount: 문서 하단 합계/총액/총결제금액/청구금액 (부가세 포함 최종 합계 금액 숫자, 없으면 0)
+- statedSupplyTotal: 문서 하단 공급가액 합계 (숫자, 없으면 0)
+- statedVatTotal: 문서 하단 부가세/세액 합계 (숫자, 없으면 0)
+- taxMode: 명세서 품목 단가·금액의 부가세 기준 ("vat-excluded" | "vat-included" | "unknown")
+  - 품목에 '공급가액'과 '부가세(VAT)'가 분리되어 있거나 하단에 별도 부가세가 합산되어 있으면 "vat-excluded"
+  - 품목 단가/금액이 이미 부가세 포함(VAT포함) 금액이면 "vat-included"
+  - 판별 불가면 "unknown"
+- items: 표 첫 줄부터 마지막 줄까지 누락 없이 모든 실제 사입 상품 행 배열
+  - productName: 제품명 (규격/입수 포함 가능)
   - quantity: 수량 (숫자, 없으면 0)
-  - unitPrice: 단가 (숫자, 없으면 0)
-  - totalPrice: 총금액 (숫자, 없으면 0)
+  - unitPrice: 표에 적힌 개당 단가 (숫자, 없으면 0)
+  - supplyAmount: 해당 행의 공급가액 (분리된 경우 숫자, 없으면 0)
+  - vatAmount: 해당 행의 부가세/세액 (분리된 경우 숫자, 없으면 0)
+  - totalPrice: 해당 행의 총금액/합계금액 (숫자, 없으면 0)
+  - priceIncludesVat: 이 행의 unitPrice/totalPrice가 이미 부가세 포함인지 여부 (boolean)
 
 규칙:
-- 1~2개만 뽑고 멈추지 말고 표의 모든 상품 행을 전부 추출해.
-- 열 순서가 달라도 문맥과 숫자로 제품명·수량·단가·총금액을 정확히 구분해.
-- 합계·실물합계·공급가액·부가세·받을금액·카드·현금·거스름돈·소계 행은 제외해.
+- 1~2개만 뽑고 멈추지 말고 표의 모든 실제 상품 행을 전부 추출해.
+- 열 순서가 달라도 문맥과 숫자로 제품명·수량·단가·공급가액·부가세·총금액을 정확히 구분해.
+- '무료배송', '배송비', '택배비', '운송비', '운임', '포장비', '수수료', '합계', '실물합계', '총합계', '공급가액', '부가세', '세액', '할인', '받을금액', '카드', '현금', '거스름돈', '소계' 같은 비품목/합계 행은 반드시 제외해.
 - 마크다운 코드블록이나 설명 없이 순수 JSON만 출력해.`;
 
   const invoiceSchema = {
@@ -95,22 +105,41 @@ export async function scanInvoiceOnServer({
         type: Type.STRING,
         description: '거래일자 YYYY-MM-DD, 없으면 빈 문자열',
       },
+      statedTotalAmount: {
+        type: Type.NUMBER,
+        description: '문서 하단 최종 합계/청구금액(부가세 포함), 없으면 0',
+      },
+      statedSupplyTotal: {
+        type: Type.NUMBER,
+        description: '문서 하단 공급가액 합계, 없으면 0',
+      },
+      statedVatTotal: {
+        type: Type.NUMBER,
+        description: '문서 하단 부가세(VAT) 합계, 없으면 0',
+      },
+      taxMode: {
+        type: Type.STRING,
+        description: 'vat-excluded | vat-included | unknown',
+      },
       items: {
         type: Type.ARRAY,
-        description: '표의 모든 상품 행 목록',
+        description: '표의 모든 실제 사입 상품 행 목록',
         items: {
           type: Type.OBJECT,
           properties: {
             productName: { type: Type.STRING },
             quantity: { type: Type.NUMBER },
             unitPrice: { type: Type.NUMBER },
+            supplyAmount: { type: Type.NUMBER },
+            vatAmount: { type: Type.NUMBER },
             totalPrice: { type: Type.NUMBER },
+            priceIncludesVat: { type: Type.BOOLEAN },
           },
-          required: ['productName', 'quantity', 'unitPrice', 'totalPrice'],
+          required: ['productName', 'quantity', 'unitPrice', 'supplyAmount', 'vatAmount', 'totalPrice'],
         },
       },
     },
-    required: ['supplier', 'date', 'items'],
+    required: ['supplier', 'date', 'statedTotalAmount', 'statedSupplyTotal', 'statedVatTotal', 'taxMode', 'items'],
   };
 
   const candidates: Array<{

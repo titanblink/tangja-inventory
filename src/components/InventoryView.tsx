@@ -14,6 +14,7 @@ import {
 import type {
   AppState,
   InventoryProductEdit,
+  InvoiceTaxMode,
   PurchaseRecord,
   ScannedInvoiceItem,
   ScannedInvoiceResult,
@@ -24,6 +25,7 @@ import {
   formatNumber,
   getKnownProductNames,
   getTodayStr,
+  resolvePurchaseAmounts,
 } from '../utils/calculations';
 import { normalizeNumericField, sanitizeIsoDate } from '../utils/invoiceParser';
 import { ImeTextInput } from './ImeTextInput';
@@ -73,6 +75,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [productName, setProductName] = useState<string>('');
   const [quantity, setQuantity] = useState<string>('20');
   const [unitPrice, setUnitPrice] = useState<string>('');
+  const [manualVatMode, setManualVatMode] = useState<'excluded' | 'included'>('excluded');
   const [memo, setMemo] = useState<string>('');
 
   useEffect(() => {
@@ -90,6 +93,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [scannedSupplier, setScannedSupplier] = useState<string>('');
   const [scannedDate, setScannedDate] = useState<string>(focusedDate || getTodayStr());
   const [scannedItems, setScannedItems] = useState<ScannedInvoiceItem[]>([]);
+  const [scannedStatedTotal, setScannedStatedTotal] = useState<number | null>(null);
+  const [scannedStatedSupply, setScannedStatedSupply] = useState<number | null>(null);
+  const [scannedStatedVat, setScannedStatedVat] = useState<number | null>(null);
+  const [scannedTaxMode, setScannedTaxMode] = useState<InvoiceTaxMode>('unknown');
+  const [bulkVatMode, setBulkVatMode] = useState<'excluded' | 'included'>('included');
   const [hasScanned, setHasScanned] = useState<boolean>(false);
   const [scannedSearch, setScannedSearch] = useState<string>('');
   const [scannedQtyDrafts, setScannedQtyDrafts] = useState<Record<number, string>>({});
@@ -115,7 +123,45 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
   const manualQtyNum = Math.max(0, Math.round(Number(quantity) || 0));
   const manualPriceNum = Math.max(0, Math.round(Number(unitPrice) || 0));
-  const manualTotal = manualQtyNum * manualPriceNum;
+
+  const manualBreakdown = useMemo(() => {
+    if (manualVatMode === 'excluded') {
+      const supplyAmount = manualQtyNum * manualPriceNum;
+      const vatAmount = Math.round(supplyAmount * 0.1);
+      const totalAmount = supplyAmount + vatAmount;
+      const effectiveUnitPrice =
+        manualQtyNum > 0
+          ? Math.round(totalAmount / manualQtyNum)
+          : Math.round(manualPriceNum * 1.1);
+      const perUnitSupply = manualPriceNum;
+      const perUnitVat = Math.max(0, effectiveUnitPrice - perUnitSupply);
+      return {
+        supplyAmount,
+        vatAmount,
+        totalAmount,
+        effectiveUnitPrice,
+        perUnitSupply,
+        perUnitVat,
+      };
+    }
+    const totalAmount = manualQtyNum * manualPriceNum;
+    const supplyAmount = Math.round(totalAmount / 1.1);
+    const vatAmount = Math.max(0, totalAmount - supplyAmount);
+    const effectiveUnitPrice = manualPriceNum;
+    const perUnitSupply =
+      manualQtyNum > 0
+        ? Math.round(supplyAmount / manualQtyNum)
+        : Math.round(manualPriceNum / 1.1);
+    const perUnitVat = Math.max(0, effectiveUnitPrice - perUnitSupply);
+    return {
+      supplyAmount,
+      vatAmount,
+      totalAmount,
+      effectiveUnitPrice,
+      perUnitSupply,
+      perUnitVat,
+    };
+  }, [manualVatMode, manualQtyNum, manualPriceNum]);
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -127,8 +173,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         date: date || getTodayStr(),
         productName: clean,
         quantity: manualQtyNum,
-        unitPrice: manualPriceNum,
-        totalAmount: manualTotal,
+        unitPrice: manualBreakdown.effectiveUnitPrice,
+        supplyAmount: manualBreakdown.supplyAmount,
+        vatAmount: manualBreakdown.vatAmount,
+        totalAmount: manualBreakdown.totalAmount,
+        vatIncluded: manualVatMode === 'included',
         supplier: supplier.trim(),
         source: 'manual',
         memo: memo.trim() || undefined,
@@ -334,24 +383,53 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 row.totalPrice ?? (row as unknown as { totalAmount?: unknown }).totalAmount
               );
               let totalPrice = totalVal !== null ? Math.max(0, Math.round(totalVal)) : null;
+              const supplyVal = normalizeNumericField(row.supplyAmount);
+              let supplyAmount = supplyVal !== null ? Math.max(0, Math.round(supplyVal)) : null;
+              const vatVal = normalizeNumericField(row.vatAmount);
+              let vatAmount = vatVal !== null ? Math.max(0, Math.round(vatVal)) : null;
 
               if (unitPrice === null && totalPrice !== null && quantity > 0) {
                 unitPrice = Math.round(totalPrice / quantity);
               } else if (totalPrice === null && unitPrice !== null && quantity > 0) {
                 totalPrice = Math.round(quantity * unitPrice);
               }
+              if (totalPrice !== null && (supplyAmount === null || vatAmount === null)) {
+                supplyAmount = Math.round(totalPrice / 1.1);
+                vatAmount = Math.max(0, totalPrice - supplyAmount);
+              }
+
+              const rawUnitVal = normalizeNumericField(row.rawUnitPrice);
+              const rawTotalVal = normalizeNumericField(row.rawTotalAmount);
 
               return {
                 productName: row.productName.trim(),
                 quantity,
                 unitPrice,
                 totalPrice,
+                supplyAmount,
+                vatAmount,
+                priceIncludesVat: row.priceIncludesVat,
+                rawUnitPrice: rawUnitVal !== null ? Math.round(rawUnitVal) : unitPrice,
+                rawTotalAmount: rawTotalVal !== null ? Math.round(rawTotalVal) : totalPrice,
               };
             })
         : [];
 
+      const statedTotal = normalizeNumericField(data.statedTotalAmount);
+      const statedSupply = normalizeNumericField(data.statedSupplyTotal);
+      const statedVat = normalizeNumericField(data.statedVatTotal);
+      const detectedTaxMode: InvoiceTaxMode =
+        data.taxMode === 'vat-excluded' || data.taxMode === 'vat-included'
+          ? data.taxMode
+          : 'unknown';
+
       setScannedSupplier(typeof data.supplier === 'string' ? data.supplier : '');
       setScannedDate(sanitizeIsoDate(data.date, fallbackDate));
+      setScannedStatedTotal(statedTotal !== null && statedTotal > 0 ? Math.round(statedTotal) : null);
+      setScannedStatedSupply(statedSupply !== null && statedSupply > 0 ? Math.round(statedSupply) : null);
+      setScannedStatedVat(statedVat !== null && statedVat > 0 ? Math.round(statedVat) : null);
+      setScannedTaxMode(detectedTaxMode);
+      setBulkVatMode(detectedTaxMode === 'vat-excluded' ? 'excluded' : 'included');
       setScannedItems(safeItems);
       setHasScanned(true);
     } catch (err) {
@@ -361,6 +439,73 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     } finally {
       setIsScanning(false);
     }
+  };
+
+  const applyBulkVatModeToScanned = (mode: 'excluded' | 'included') => {
+    setBulkVatMode(mode);
+    setScannedQtyDrafts({});
+    setScannedPriceDrafts({});
+    setScannedTotalDrafts({});
+    setScannedItems((prev) =>
+      prev.map((item) => {
+        const qty = Math.max(0, item.quantity);
+        const baseLine =
+          item.rawTotalAmount !== undefined && item.rawTotalAmount !== null
+            ? item.rawTotalAmount
+            : item.rawUnitPrice !== undefined && item.rawUnitPrice !== null && qty > 0
+              ? item.rawUnitPrice * qty
+              : item.totalPrice;
+
+        if (baseLine === null || baseLine === undefined) {
+          if (item.rawUnitPrice !== undefined && item.rawUnitPrice !== null) {
+            const unit =
+              mode === 'excluded'
+                ? Math.round(item.rawUnitPrice * 1.1)
+                : item.rawUnitPrice;
+            return { ...item, unitPrice: unit };
+          }
+          return item;
+        }
+
+        if (mode === 'excluded') {
+          const supplyAmount = Math.round(baseLine);
+          const vatAmount = Math.round(supplyAmount * 0.1);
+          const totalPrice = supplyAmount + vatAmount;
+          const unitPrice =
+            qty > 0
+              ? Math.round(totalPrice / qty)
+              : item.rawUnitPrice !== undefined && item.rawUnitPrice !== null
+                ? Math.round(item.rawUnitPrice * 1.1)
+                : null;
+          return {
+            ...item,
+            supplyAmount,
+            vatAmount,
+            totalPrice,
+            unitPrice,
+            priceIncludesVat: false,
+          };
+        }
+
+        const totalPrice = Math.round(baseLine);
+        const supplyAmount = Math.round(totalPrice / 1.1);
+        const vatAmount = Math.max(0, totalPrice - supplyAmount);
+        const unitPrice =
+          qty > 0
+            ? Math.round(totalPrice / qty)
+            : item.rawUnitPrice !== undefined && item.rawUnitPrice !== null
+              ? item.rawUnitPrice
+              : null;
+        return {
+          ...item,
+          supplyAmount,
+          vatAmount,
+          totalPrice,
+          unitPrice,
+          priceIncludesVat: true,
+        };
+      })
+    );
   };
 
   const updateScannedRow = (
@@ -387,6 +532,20 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             next.unitPrice = Math.round(next.totalPrice / next.quantity);
           }
         }
+
+        if (editedField && next.totalPrice !== null) {
+          const supply = Math.round(next.totalPrice / 1.1);
+          const vat = Math.max(0, next.totalPrice - supply);
+          next.supplyAmount = supply;
+          next.vatAmount = vat;
+          if (editedField !== 'quantity') {
+            next.rawTotalAmount = bulkVatMode === 'excluded' ? supply : next.totalPrice;
+            next.rawUnitPrice =
+              next.quantity > 0
+                ? Math.round((next.rawTotalAmount ?? next.totalPrice) / next.quantity)
+                : next.unitPrice;
+          }
+        }
         return next;
       })
     );
@@ -408,20 +567,34 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
     onAddPurchases(
       valid.map((item) => {
-        const resolvedUnitPrice =
-          item.unitPrice !== null
-            ? item.unitPrice
-            : item.totalPrice !== null && item.quantity > 0
-              ? Math.round(item.totalPrice / item.quantity)
-              : 0;
         const resolvedTotalAmount =
-          item.totalPrice !== null ? item.totalPrice : item.quantity * resolvedUnitPrice;
+          item.totalPrice !== null
+            ? Math.round(item.totalPrice)
+            : item.unitPrice !== null
+              ? Math.round(item.quantity * item.unitPrice)
+              : 0;
+        const resolvedSupplyAmount =
+          item.supplyAmount !== undefined && item.supplyAmount !== null
+            ? Math.round(item.supplyAmount)
+            : Math.round(resolvedTotalAmount / 1.1);
+        const resolvedVatAmount =
+          item.vatAmount !== undefined && item.vatAmount !== null
+            ? Math.round(item.vatAmount)
+            : Math.max(0, resolvedTotalAmount - resolvedSupplyAmount);
+        const resolvedUnitPrice =
+          item.quantity > 0
+            ? Math.round(resolvedTotalAmount / item.quantity)
+            : item.unitPrice ?? 0;
+
         return {
           date: sanitizeIsoDate(scannedDate, getTodayStr()),
           productName: item.productName.trim(),
           quantity: item.quantity,
           unitPrice: resolvedUnitPrice,
+          supplyAmount: resolvedSupplyAmount,
+          vatAmount: resolvedVatAmount,
           totalAmount: resolvedTotalAmount,
+          vatIncluded: bulkVatMode === 'included',
           supplier: scannedSupplier.trim(),
           source: 'invoice-scan',
         };
@@ -432,6 +605,10 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setScannedItems([]);
     setHasScanned(false);
     setScannedSupplier('');
+    setScannedStatedTotal(null);
+    setScannedStatedSupply(null);
+    setScannedStatedVat(null);
+    setScannedTaxMode('unknown');
     setScannedSearch('');
     setScannedQtyDrafts({});
     setScannedPriceDrafts({});
@@ -588,7 +765,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       const isUnspecified = !cleanSupplier;
       const key = isUnspecified ? UNSPECIFIED : cleanSupplier;
       const qty = Math.max(0, Number(p.quantity) || 0);
-      const amt = Math.max(0, Number(p.totalAmount) || qty * (Number(p.unitPrice) || 0));
+      const amt = resolvePurchaseAmounts(p).totalAmount;
       const inMonth = Boolean(supplierSummaryMonth) && p.date.startsWith(supplierSummaryMonth);
 
       const entry = map.get(key) ?? {
@@ -641,8 +818,33 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     return { rows, grand };
   }, [state.purchases, supplierSummaryMonth]);
 
+  const scannedTotals = useMemo(() => {
+    let supplySum = 0;
+    let vatSum = 0;
+    let totalSum = 0;
+    for (const it of scannedItems) {
+      const total = it.totalPrice ?? it.quantity * (it.unitPrice ?? 0);
+      const supply =
+        it.supplyAmount !== undefined && it.supplyAmount !== null
+          ? it.supplyAmount
+          : Math.round(total / 1.1);
+      const vat =
+        it.vatAmount !== undefined && it.vatAmount !== null
+          ? it.vatAmount
+          : Math.max(0, total - supply);
+      supplySum += supply;
+      vatSum += vat;
+      totalSum += total;
+    }
+    return { supplySum, vatSum, totalSum };
+  }, [scannedItems]);
+
   const focusedPurchaseTotal = useMemo(
-    () => purchaseHistory.reduce((acc, p) => acc + p.totalAmount, 0),
+    () =>
+      purchaseHistory.reduce(
+        (acc, p) => acc + resolvePurchaseAmounts(p).totalAmount,
+        0
+      ),
     [purchaseHistory]
   );
 
@@ -652,7 +854,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <p className="text-xs font-medium text-slate-500">
-            [{state.storeName}] 매장 전용 · 보관 재고 · 기계 투입 재고 · 사입 등록 · 명세서 스캔
+            [공용 창고 · 현재 매장: {state.storeName}] 보관 재고(전 매장 공용) · 기계 투입 재고 · 사입 등록(부가세 포함)
           </p>
           <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">
             사입 · 재고관리
@@ -677,18 +879,20 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       {/* 4-Column Dual Stock Valuation Summary */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs font-medium text-slate-500">보관 재고 (창고 잔여 = 사입 - 순공급)</p>
+          <p className="text-xs font-medium text-slate-500">
+            공용 창고 보관 재고 (총 사입 - 전 매장 순투입)
+          </p>
           <p className="mt-2 text-2xl font-bold text-slate-900 font-mono-num">
             {formatKRW(totals.warehouseAmount)}
           </p>
           <p className="mt-1 text-xs text-slate-500 font-mono-num">
-            보관 수량 {formatNumber(totals.warehouseQty)}개
+            보관 수량 {formatNumber(totals.warehouseQty)}개 · 전 매장 공용
           </p>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5">
           <p className="text-xs font-medium text-slate-500">
-            기계 투입 재고 (1~{state.machines.length}번 슬롯 잔여 합계)
+            기계 투입 재고 ({state.storeName} · 1~{state.machines.length}번 슬롯 잔여)
           </p>
           <p className="mt-2 text-2xl font-bold text-blue-700 font-mono-num">
             {formatKRW(totals.machineAmount)}
@@ -699,7 +903,9 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs font-medium text-slate-500">총 합계 재고 (창고 + 기계)</p>
+          <p className="text-xs font-medium text-slate-500">
+            총 합계 재고 (공용 창고 + 현재 매장 기계)
+          </p>
           <p className="mt-2 text-2xl font-bold text-emerald-700 font-mono-num">
             {formatKRW(totals.combinedAmount)}
           </p>
@@ -710,7 +916,9 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
         <div className="bg-white border border-slate-200 rounded-xl p-5">
           <p className="text-xs font-medium text-slate-500">
-            {focusedDate ? `${focusedDate} 사입액` : '누적 총 사입액'}
+            {focusedDate
+              ? `${focusedDate} 실지출 사입액 (VAT포함)`
+              : '누적 총 사입액 (VAT포함 실지출)'}
           </p>
           <p className="mt-2 text-2xl font-bold text-rose-700 font-mono-num">
             {formatKRW(focusedDate ? focusedPurchaseTotal : totals.totalPurchasedAmount)}
@@ -762,8 +970,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
         {inputMode === 'manual' ? (
           <form onSubmit={handleManualSubmit} className="p-5">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3.5 items-end">
-              <div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3.5 items-end">
+              <div className="lg:col-span-2">
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   사입 날짜
                 </label>
@@ -776,7 +984,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 />
               </div>
 
-              <div>
+              <div className="lg:col-span-2">
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   거래처 (선택)
                 </label>
@@ -789,7 +997,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 />
               </div>
 
-              <div className="lg:col-span-2">
+              <div className="lg:col-span-3">
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   제품명
                 </label>
@@ -802,7 +1010,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                         (p) => p.productName.toLowerCase() === val.trim().toLowerCase()
                       );
                       if (matched && matched.latestUnitPrice > 0) {
-                        setUnitPrice(String(matched.latestUnitPrice));
+                        const suggested =
+                          manualVatMode === 'included'
+                            ? matched.latestUnitPrice
+                            : Math.round(matched.latestUnitPrice / 1.1);
+                        setUnitPrice(String(suggested));
                       }
                     }
                   }}
@@ -814,7 +1026,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 />
               </div>
 
-              <div>
+              <div className="lg:col-span-1">
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   수량 (개)
                 </label>
@@ -824,21 +1036,47 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   value={quantity}
                   onChange={(e) => setQuantity(e.target.value)}
                   required
-                  className="w-full px-3 py-2 text-sm font-mono-num bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  className="w-full px-2.5 py-2 text-sm font-mono-num bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                 />
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  단가 (원)
-                </label>
+              <div className="lg:col-span-4">
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-medium text-slate-700">
+                    단가 (원)
+                  </label>
+                  <div className="inline-flex items-center gap-0.5 p-0.5 bg-slate-100 rounded-md">
+                    <button
+                      type="button"
+                      onClick={() => setManualVatMode('excluded')}
+                      className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                        manualVatMode === 'excluded'
+                          ? 'bg-white text-blue-700 shadow-xs font-semibold'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      부가세 별도 (+10%)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setManualVatMode('included')}
+                      className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                        manualVatMode === 'included'
+                          ? 'bg-white text-emerald-700 shadow-xs font-semibold'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      부가세 포함
+                    </button>
+                  </div>
+                </div>
                 <input
                   type="number"
                   min={0}
-                  step={100}
+                  step={10}
                   value={unitPrice}
                   onChange={(e) => setUnitPrice(e.target.value)}
-                  placeholder="예: 2800"
+                  placeholder={manualVatMode === 'excluded' ? '공급가 단가 예: 2522' : 'VAT포함 단가 예: 2800'}
                   required
                   className="w-full px-3 py-2 text-sm font-mono-num bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                 />
@@ -846,8 +1084,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             </div>
 
             <div className="mt-4 pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-4">
-              <div className="flex items-center gap-4">
-                <div className="w-64">
+              <div className="flex flex-wrap items-center gap-4">
+                <div className="w-56">
                   <ImeTextInput
                     value={memo}
                     onChangeValue={setMemo}
@@ -856,11 +1094,27 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     className="w-full px-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                   />
                 </div>
-                <div className="text-xs text-slate-500">
-                  산출 총금액:{' '}
-                  <strong className="text-base font-bold text-rose-700 font-mono-num ml-1">
-                    {formatKRW(manualTotal)}
-                  </strong>
+                <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-slate-600">
+                  <div>
+                    산출 총금액(실지출액):{' '}
+                    <strong className="text-base font-bold text-rose-700 font-mono-num ml-1">
+                      {formatKRW(manualBreakdown.totalAmount)}
+                    </strong>
+                    <span className="ml-1.5 text-[11px] text-slate-500 font-mono-num">
+                      (공급가 {formatKRW(manualBreakdown.supplyAmount)} + VAT{' '}
+                      {formatKRW(manualBreakdown.vatAmount)})
+                    </span>
+                  </div>
+                  <div>
+                    VAT 포함 개당 실단가:{' '}
+                    <strong className="text-sm font-bold text-slate-900 font-mono-num ml-1">
+                      {formatKRW(manualBreakdown.effectiveUnitPrice)}
+                    </strong>
+                    <span className="ml-1.5 text-[11px] text-slate-500 font-mono-num">
+                      (공급가 {formatKRW(manualBreakdown.perUnitSupply)} + VAT{' '}
+                      {formatKRW(manualBreakdown.perUnitVat)})
+                    </span>
+                  </div>
                 </div>
               </div>
 
@@ -869,7 +1123,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span>사입 등록 · 창고 입고</span>
+                <span>사입 등록 · 공용 창고 입고</span>
               </button>
             </div>
           </form>
@@ -1042,21 +1296,92 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       </div>
                     </div>
 
+                    {/* VAT Bulk Mode & Document Total Verification Bar */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 bg-slate-50 border border-slate-200 rounded-lg">
+                      <div className="inline-flex items-center gap-1 p-0.5 bg-white border border-slate-200 rounded-md">
+                        <button
+                          type="button"
+                          onClick={() => applyBulkVatModeToScanned('excluded')}
+                          className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                            bulkVatMode === 'excluded'
+                              ? 'bg-blue-600 text-white font-semibold'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          전체 부가세 별도(+10%) 적용
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyBulkVatModeToScanned('included')}
+                          className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                            bulkVatMode === 'included'
+                              ? 'bg-emerald-600 text-white font-semibold'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          전체 부가세 포함 적용
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                        {scannedTaxMode !== 'unknown' && (
+                          <span className="text-slate-500">
+                            인식 기준:{' '}
+                            <strong className="text-slate-700">
+                              {scannedTaxMode === 'vat-excluded'
+                                ? '부가세 별도 명세서'
+                                : '부가세 포함 명세서'}
+                            </strong>
+                          </span>
+                        )}
+                        {scannedStatedTotal !== null && scannedStatedTotal > 0 ? (
+                          (() => {
+                            const diff = Math.abs(scannedTotals.totalSum - scannedStatedTotal);
+                            const isMatch = diff <= 10;
+                            return (
+                              <span
+                                className={`px-2 py-0.5 font-medium rounded border font-mono-num ${
+                                  isMatch
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : 'bg-amber-50 text-amber-800 border-amber-200'
+                                }`}
+                              >
+                                {isMatch
+                                  ? `명세서 하단 총액(${formatKRW(scannedStatedTotal)}) 일치`
+                                  : `하단 총액(${formatKRW(scannedStatedTotal)})과 차액 ${formatKRW(diff)} 확인`}
+                              </span>
+                            );
+                          })()
+                        ) : (
+                          <span className="px-2 py-0.5 text-slate-500 bg-white border border-slate-200 rounded">
+                            하단 총액 미인식 (품목 합계 기준)
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
                     <div className="overflow-visible border border-slate-200 rounded-lg">
                       <table className="w-full text-xs">
                         <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                           <tr>
                             <th className="py-2 px-2.5 text-left font-medium">제품명 (수정 가능)</th>
-                            <th className="py-2 px-2 text-right font-medium w-20">수량 (개)</th>
-                            <th className="py-2 px-2 text-right font-medium w-24">단가 (원)</th>
-                            <th className="py-2 px-2 text-right font-medium w-28">총금액 (원)</th>
+                            <th className="py-2 px-2 text-right font-medium w-16">수량</th>
+                            <th className="py-2 px-2 text-right font-medium w-28">
+                              실단가 (VAT포함)
+                            </th>
+                            <th className="py-2 px-2 text-right font-medium w-28">
+                              공급가 / VAT
+                            </th>
+                            <th className="py-2 px-2 text-right font-medium w-28">
+                              총금액 (실지출)
+                            </th>
                             <th className="py-2 px-2 w-8"></th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
                           {filteredScannedRows.length === 0 ? (
                             <tr>
-                              <td colSpan={5} className="py-6 text-center text-slate-400">
+                              <td colSpan={6} className="py-6 text-center text-slate-400">
                                 {scannedItems.length === 0
                                   ? '추출된 상품 행이 없습니다. 상단 "+ 행 추가" 버튼으로 직접 입력할 수 있습니다.'
                                   : '검색 조건과 일치하는 추출 품목이 없습니다.'}
@@ -1087,9 +1412,25 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                                     ? String(computedTotal)
                                     : '';
 
+                              const rowTotalNum = computedTotal ?? 0;
+                              const rowSupply =
+                                item.supplyAmount !== undefined && item.supplyAmount !== null
+                                  ? item.supplyAmount
+                                  : Math.round(rowTotalNum / 1.1);
+                              const rowVat =
+                                item.vatAmount !== undefined && item.vatAmount !== null
+                                  ? item.vatAmount
+                                  : Math.max(0, rowTotalNum - rowSupply);
+                              const unitVal = item.unitPrice ?? 0;
+                              const perUnitSupply =
+                                item.quantity > 0
+                                  ? Math.round(rowSupply / item.quantity)
+                                  : Math.round(unitVal / 1.1);
+                              const perUnitVat = Math.max(0, unitVal - perUnitSupply);
+
                               return (
                                 <tr key={idx}>
-                                  <td className="p-1.5">
+                                  <td className="p-1.5 align-top">
                                     <ImeTextInput
                                       value={item.productName}
                                       onChangeValue={(val) =>
@@ -1101,7 +1442,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                                       className="w-full px-2 py-1.5 text-xs bg-white border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
                                     />
                                   </td>
-                                  <td className="p-1.5">
+                                  <td className="p-1.5 align-top">
                                     <input
                                       type="number"
                                       min={0}
@@ -1130,11 +1471,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                                       className="w-full px-2 py-1.5 text-right font-mono-num bg-white border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
                                     />
                                   </td>
-                                  <td className="p-1.5">
+                                  <td className="p-1.5 align-top">
                                     <input
                                       type="number"
                                       min={0}
-                                      step={100}
+                                      step={10}
                                       value={priceDisplay}
                                       placeholder="미입력"
                                       onChange={(e) => {
@@ -1159,15 +1500,26 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                                           return next;
                                         });
                                       }}
-                                      aria-label="추출 단가 수정"
+                                      aria-label="추출 실단가 수정"
                                       className="w-full px-2 py-1.5 text-right font-mono-num bg-white border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
                                     />
+                                    {unitVal > 0 && (
+                                      <p className="mt-0.5 text-[10px] text-right text-slate-400 font-mono-num leading-tight">
+                                        공급 {formatKRW(perUnitSupply)} + VAT {formatKRW(perUnitVat)}
+                                      </p>
+                                    )}
                                   </td>
-                                  <td className="p-1.5">
+                                  <td className="p-1.5 align-top text-right font-mono-num text-[11px] text-slate-600">
+                                    <div>{formatKRW(rowSupply)}</div>
+                                    <div className="text-[10px] text-slate-400">
+                                      VAT {formatKRW(rowVat)}
+                                    </div>
+                                  </td>
+                                  <td className="p-1.5 align-top">
                                     <input
                                       type="number"
                                       min={0}
-                                      step={100}
+                                      step={10}
                                       value={totalDisplay}
                                       placeholder="미입력"
                                       onChange={(e) => {
@@ -1196,7 +1548,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                                       className="w-full px-2 py-1.5 text-right font-mono-num font-semibold text-slate-900 bg-white border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
                                     />
                                   </td>
-                                  <td className="p-1.5 text-center">
+                                  <td className="p-1.5 text-center align-top">
                                     <button
                                       type="button"
                                       onClick={() => handleRemoveScannedRow(idx)}
@@ -1214,19 +1566,25 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       </table>
                     </div>
 
-                    <div className="flex items-center justify-between pt-2">
-                      <span className="text-xs text-slate-600">
-                        검토 합계 ({scannedItems.length}건):{' '}
-                        <strong className="text-sm font-bold text-rose-700 font-mono-num">
-                          {formatKRW(
-                            scannedItems.reduce(
-                              (acc, it) =>
-                                acc + (it.totalPrice ?? it.quantity * (it.unitPrice ?? 0)),
-                              0
-                            )
+                    <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                      <div className="text-xs text-slate-600 space-y-0.5">
+                        <div>
+                          실지출 합계 ({scannedItems.length}건 · VAT포함):{' '}
+                          <strong className="text-sm font-bold text-rose-700 font-mono-num">
+                            {formatKRW(scannedTotals.totalSum)}
+                          </strong>
+                        </div>
+                        <div className="text-[11px] text-slate-500 font-mono-num">
+                          공급가액 {formatKRW(scannedTotals.supplySum)} + 부가세(VAT){' '}
+                          {formatKRW(scannedTotals.vatSum)}
+                          {scannedStatedSupply !== null && scannedStatedVat !== null && (
+                            <span className="ml-2 text-slate-400">
+                              (명세서 표기: 공급가 {formatKRW(scannedStatedSupply)} + VAT{' '}
+                              {formatKRW(scannedStatedVat)})
+                            </span>
                           )}
-                        </strong>
-                      </span>
+                        </div>
+                      </div>
                       <button
                         type="button"
                         onClick={handleConfirmScanned}
@@ -1253,7 +1611,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               제품별 보관 재고 · 기계 투입 재고 현황 ({filteredProducts.length}종)
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              사입 수량에서 기계 공급(및 교환 반납)을 차감한 보관 재고(창고)와 현재 기계 슬롯에 들어가 있는 투입 재고 합계를 분리 표시합니다.
+              공용 창고 사입 수량에서 전 매장 기계 순투입을 차감한 보관 재고(공용 창고)와 현재 매장({state.storeName}) 기계 슬롯의 투입 재고 합계를 분리 표시합니다.
             </p>
           </div>
 
@@ -1351,11 +1709,13 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   />
                 </th>
                 <th className="py-2.5 px-3 text-left font-medium">제품명</th>
-                <th className="py-2.5 px-3 text-right font-medium">단가</th>
+                <th className="py-2.5 px-3 text-right font-medium">실단가 (VAT포함)</th>
                 <th className="py-2.5 px-3 text-right font-medium">누적 사입</th>
-                <th className="py-2.5 px-3 text-right font-medium">누적 순공급</th>
-                <th className="py-2.5 px-3 text-right font-medium">보관 재고 (창고)</th>
-                <th className="py-2.5 px-3 text-right font-medium">기계 투입 재고 (잔여)</th>
+                <th className="py-2.5 px-3 text-right font-medium">전 매장 순투입</th>
+                <th className="py-2.5 px-3 text-right font-medium">보관 재고 (공용 창고)</th>
+                <th className="py-2.5 px-3 text-right font-medium">
+                  기계 투입 재고 ({state.storeName})
+                </th>
                 <th className="py-2.5 px-4 text-right font-medium">총 합계 재고</th>
               </tr>
             </thead>
@@ -1369,6 +1729,9 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               ) : (
                 filteredProducts.map((p) => {
                   const isChecked = selectedProducts.has(p.productName);
+                  const unitVatInc = Math.round(p.latestUnitPrice || 0);
+                  const unitSupply = Math.round(unitVatInc / 1.1);
+                  const unitVat = Math.max(0, unitVatInc - unitSupply);
                   return (
                     <tr
                       key={p.productName}
@@ -1391,8 +1754,15 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                           </span>
                         )}
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono-num text-slate-600">
-                        {formatKRW(p.latestUnitPrice)}
+                      <td className="py-2.5 px-3 text-right font-mono-num text-slate-700">
+                        <span className="font-medium text-slate-900">
+                          {formatKRW(unitVatInc)}
+                        </span>
+                        {unitVatInc > 0 && (
+                          <span className="block text-[10px] text-slate-400">
+                            (공급가 {formatKRW(unitSupply)} + VAT {formatKRW(unitVat)})
+                          </span>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono-num text-slate-600">
                         {formatNumber(p.totalPurchasedQty)}개
@@ -1440,9 +1810,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       {/* Purchase History Table */}
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-base font-semibold text-slate-900">
-            사입 내역서 ({purchaseHistory.length}건)
-          </h2>
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">
+              사입 내역서 ({purchaseHistory.length}건 · 공용 창고 · 부가세 포함 실지출 기준)
+            </h2>
+          </div>
 
           <div className="flex items-center gap-2">
             <input
@@ -1472,48 +1844,65 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 <th className="py-2.5 px-3 text-left font-medium">제품명</th>
                 <th className="py-2.5 px-3 text-left font-medium">입력방식</th>
                 <th className="py-2.5 px-3 text-right font-medium">수량</th>
-                <th className="py-2.5 px-3 text-right font-medium">단가</th>
-                <th className="py-2.5 px-4 text-right font-medium">총금액</th>
+                <th className="py-2.5 px-3 text-right font-medium">실단가 (VAT포함)</th>
+                <th className="py-2.5 px-3 text-right font-medium">공급가액</th>
+                <th className="py-2.5 px-3 text-right font-medium">부가세 (VAT)</th>
+                <th className="py-2.5 px-4 text-right font-medium">총금액 (실지출)</th>
                 <th className="py-2.5 px-3 text-right font-medium">삭제</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {purchaseHistory.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-8 text-center text-slate-500">
+                  <td colSpan={10} className="py-8 text-center text-slate-500">
                     해당 조건의 사입 내역이 없습니다.
                   </td>
                 </tr>
               ) : (
-                purchaseHistory.map((p) => (
-                  <tr key={p.id} className="hover:bg-slate-50/70">
-                    <td className="py-2.5 px-4 font-mono-num text-slate-600">{p.date}</td>
-                    <td className="py-2.5 px-3 text-slate-600">{p.supplier || '-'}</td>
-                    <td className="py-2.5 px-3 font-medium text-slate-900">{p.productName}</td>
-                    <td className="py-2.5 px-3 text-slate-500">
-                      {p.source === 'invoice-scan' ? '명세서 스캔' : '직접 입력'}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono-num text-slate-700">
-                      {formatNumber(p.quantity)}개
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono-num text-slate-600">
-                      {formatKRW(p.unitPrice)}
-                    </td>
-                    <td className="py-2.5 px-4 text-right font-mono-num font-semibold text-rose-700">
-                      {formatKRW(p.totalAmount)}
-                    </td>
-                    <td className="py-2.5 px-3 text-right">
-                      <button
-                        type="button"
-                        onClick={() => onDeletePurchase(p.id)}
-                        aria-label="사입 내역 삭제"
-                        className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </td>
-                  </tr>
-                ))
+                purchaseHistory.map((p) => {
+                  const resolved = resolvePurchaseAmounts(p);
+                  return (
+                    <tr key={p.id} className="hover:bg-slate-50/70">
+                      <td className="py-2.5 px-4 font-mono-num text-slate-600">{p.date}</td>
+                      <td className="py-2.5 px-3 text-slate-600">{p.supplier || '-'}</td>
+                      <td className="py-2.5 px-3 font-medium text-slate-900">{p.productName}</td>
+                      <td className="py-2.5 px-3 text-slate-500">
+                        {p.source === 'invoice-scan' ? '명세서 스캔' : '직접 입력'}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono-num text-slate-700">
+                        {formatNumber(resolved.quantity)}개
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono-num text-slate-700">
+                        <span className="font-medium text-slate-900">
+                          {formatKRW(resolved.unitPrice)}
+                        </span>
+                        <span className="block text-[10px] text-slate-400">
+                          (공급가 {formatKRW(resolved.perUnitSupply)} + VAT{' '}
+                          {formatKRW(resolved.perUnitVat)})
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono-num text-slate-600">
+                        {formatKRW(resolved.supplyAmount)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono-num text-slate-500">
+                        {formatKRW(resolved.vatAmount)}
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono-num font-semibold text-rose-700">
+                        {formatKRW(resolved.totalAmount)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => onDeletePurchase(p.id)}
+                          aria-label="사입 내역 삭제"
+                          className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -1528,7 +1917,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               거래처별 총 사입금액 ({supplierSummaries.rows.length}곳 · 가나다순)
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              거래처를 가나다순으로 정렬하여 선택 월의 누적 사입금액과 전체 총 사입금액을 함께 표시합니다.
+              거래처를 가나다순으로 정렬하여 부가세 포함 실지출 기준의 월 누적 및 전체 총 사입금액을 표시합니다.
             </p>
           </div>
 
@@ -1689,7 +2078,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   선택 제품 정보 수정 ({editDrafts.length}건)
                 </h3>
                 <p className="text-[11px] text-slate-500 mt-0.5">
-                  제품명, 사입 단가, 창고 보관 재고 수량을 수정하면 전체 매장 및 장부에 반영됩니다.
+                  제품명, VAT 포함 실단가, 공용 창고 보관 재고 수량을 수정하면 전체 매장에 반영됩니다.
                 </p>
               </div>
               <button
@@ -1707,9 +2096,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                   <tr>
                     <th className="py-2 px-2.5 text-left font-medium">제품명</th>
-                    <th className="py-2 px-2 text-right font-medium w-28">단가 (원)</th>
-                    <th className="py-2 px-2 text-right font-medium w-28">창고 재고 (개)</th>
-                    <th className="py-2 px-2.5 text-right font-medium w-24">기계 재고</th>
+                    <th className="py-2 px-2 text-right font-medium w-32">실단가 (VAT포함)</th>
+                    <th className="py-2 px-2 text-right font-medium w-28">공용 창고 (개)</th>
+                    <th className="py-2 px-2.5 text-right font-medium w-28">
+                      {state.storeName} 기계
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">

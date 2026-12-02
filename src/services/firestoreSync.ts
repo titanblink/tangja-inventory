@@ -20,7 +20,9 @@ import type {
   PurchaseRecord,
   StoreBranch,
 } from '../types';
-import { getAllStores, normalizeAppState } from '../utils/calculations';
+import { getAllStores, normalizeAppState, resolvePurchaseAmounts } from '../utils/calculations';
+
+const purchaseFsStoreMap = new Map<string, string>();
 
 function toFirestoreStoreId(uid: string, localStoreId = 'primary'): string {
   if (!localStoreId || localStoreId === 'primary' || localStoreId === uid) {
@@ -74,13 +76,17 @@ function sanitizeMachinePayload(uid: string, machine: MachineConfig) {
 }
 
 function sanitizePurchasePayload(uid: string, purchase: PurchaseRecord) {
+  const resolved = resolvePurchaseAmounts(purchase);
   return {
     ownerId: uid,
     date: purchase.date,
     productName: purchase.productName.trim().slice(0, 100),
-    quantity: Math.max(1, Math.round(Number(purchase.quantity) || 1)),
-    unitPrice: Math.max(0, Math.round(Number(purchase.unitPrice) || 0)),
-    totalAmount: Math.max(0, Math.round(Number(purchase.totalAmount) || 0)),
+    quantity: Math.max(1, resolved.quantity || 1),
+    unitPrice: Math.max(0, resolved.unitPrice),
+    supplyAmount: Math.max(0, resolved.supplyAmount),
+    vatAmount: Math.max(0, resolved.vatAmount),
+    totalAmount: Math.max(0, resolved.totalAmount),
+    vatIncluded: Boolean(resolved.vatIncluded),
     supplier: (purchase.supplier || '').trim().slice(0, 100),
     source: purchase.source,
     memo: (purchase.memo || '').trim().slice(0, 200),
@@ -216,7 +222,7 @@ export async function overwriteStoreInFirestore(
     handleFirestoreError(error, OperationType.WRITE, `stores/${uid}`);
   }
 
-  // 3. Write each store's own machines, dailyLedgers, and isolated purchases
+  // 3. Write each store's own machines and dailyLedgers, and write shared warehouse purchases to primary store
   try {
     for (const branch of allStores) {
       const fsStoreId = branch.id === primaryBranch.id ? uid : toFirestoreStoreId(uid, branch.id);
@@ -242,16 +248,14 @@ export async function overwriteStoreInFirestore(
           sanitizeDailyLedgerPayload(uid, rec)
         );
       }
-      const branchPurchases = Array.isArray(branch.purchases)
-        ? branch.purchases
-        : fsStoreId === uid
-          ? targetState.purchases
-          : [];
-      for (const p of branchPurchases) {
-        batch.set(
-          doc(db, 'stores', fsStoreId, 'purchases', p.id),
-          sanitizePurchasePayload(uid, p)
-        );
+      if (fsStoreId === uid) {
+        for (const p of targetState.purchases) {
+          purchaseFsStoreMap.set(p.id, uid);
+          batch.set(
+            doc(db, 'stores', uid, 'purchases', p.id),
+            sanitizePurchasePayload(uid, p)
+          );
+        }
       }
       await batch.commit();
     }
@@ -293,11 +297,22 @@ export function subscribeStoreFromFirestore(
       }
     }
 
+    // Aggregate & deduplicate shared warehouse purchases across primary + any legacy branch collections
+    const sharedPurchaseMap = new Map<string, PurchaseRecord>();
+    for (const meta of orderedMeta) {
+      for (const p of purchasesByStore.get(meta.id) ?? []) {
+        if (!sharedPurchaseMap.has(p.id)) {
+          sharedPurchaseMap.set(p.id, p);
+        }
+      }
+    }
+    const sharedPurchases = Array.from(sharedPurchaseMap.values());
+
     const branches: StoreBranch[] = orderedMeta.map((meta) => ({
       id: meta.id,
       name: meta.name,
       machines: [...(machinesByStore.get(meta.id) ?? [])].sort((a, b) => a.id - b.id),
-      purchases: [...(purchasesByStore.get(meta.id) ?? [])],
+      purchases: sharedPurchases,
       dailyRecords: { ...(ledgersByStore.get(meta.id) ?? {}) },
     }));
 
@@ -312,7 +327,7 @@ export function subscribeStoreFromFirestore(
           activeStoreId: active.id,
           stores: branches,
           machines: active.machines,
-          purchases: [...(active.purchases ?? [])],
+          purchases: sharedPurchases,
           dailyRecords: active.dailyRecords,
         },
         active.id
@@ -380,13 +395,20 @@ export function subscribeStoreFromFirestore(
         const list: PurchaseRecord[] = snap.docs.map((d) => {
           const data = d.data();
           const createdAtTs = data.createdAt?.toDate ? data.createdAt.toDate().toISOString() : '';
+          purchaseFsStoreMap.set(d.id, fsStoreId);
           return {
             id: d.id,
             date: String(data.date || ''),
             productName: String(data.productName || ''),
             quantity: Number(data.quantity || 0),
             unitPrice: Number(data.unitPrice || 0),
+            supplyAmount:
+              typeof data.supplyAmount === 'number' ? data.supplyAmount : undefined,
+            vatAmount:
+              typeof data.vatAmount === 'number' ? data.vatAmount : undefined,
             totalAmount: Number(data.totalAmount || 0),
+            vatIncluded:
+              typeof data.vatIncluded === 'boolean' ? data.vatIncluded : undefined,
             supplier: String(data.supplier || ''),
             source: data.source === 'invoice-scan' ? 'invoice-scan' : 'manual',
             memo: data.memo ? String(data.memo) : undefined,
@@ -493,6 +515,42 @@ export async function deleteStoreBranchInFirestore(
   const fsStoreId = toFirestoreStoreId(uid, localStoreId);
   const storePath = `stores/${fsStoreId}`;
   try {
+    // Migrate any legacy branch purchases to shared primary store before deleting branch
+    const legacyPurSnap = await getDocs(
+      query(collection(db, 'stores', fsStoreId, 'purchases'), where('ownerId', '==', uid))
+    );
+    if (!legacyPurSnap.empty) {
+      const migrateBatch = writeBatch(db);
+      legacyPurSnap.forEach((d) => {
+        const data = d.data();
+        const resolved = resolvePurchaseAmounts({
+          quantity: Number(data.quantity || 0),
+          unitPrice: Number(data.unitPrice || 0),
+          totalAmount: Number(data.totalAmount || 0),
+          supplyAmount: typeof data.supplyAmount === 'number' ? data.supplyAmount : undefined,
+          vatAmount: typeof data.vatAmount === 'number' ? data.vatAmount : undefined,
+          vatIncluded: typeof data.vatIncluded === 'boolean' ? data.vatIncluded : undefined,
+        });
+        purchaseFsStoreMap.set(d.id, uid);
+        migrateBatch.set(doc(db, 'stores', uid, 'purchases', d.id), {
+          ownerId: uid,
+          date: String(data.date || ''),
+          productName: String(data.productName || '').slice(0, 100),
+          quantity: Math.max(1, resolved.quantity || 1),
+          unitPrice: Math.max(0, resolved.unitPrice),
+          supplyAmount: Math.max(0, resolved.supplyAmount),
+          vatAmount: Math.max(0, resolved.vatAmount),
+          totalAmount: Math.max(0, resolved.totalAmount),
+          vatIncluded: Boolean(resolved.vatIncluded),
+          supplier: String(data.supplier || '').slice(0, 100),
+          source: data.source === 'invoice-scan' ? 'invoice-scan' : 'manual',
+          memo: String(data.memo || '').slice(0, 200),
+          createdAt: serverTimestamp(),
+        });
+      });
+      await migrateBatch.commit();
+    }
+
     await clearStoreSubcollections(uid, fsStoreId, true);
     await deleteDoc(doc(db, 'stores', fsStoreId));
   } catch (error) {
@@ -550,15 +608,15 @@ export async function deleteMachineDoc(
 
 export async function syncPurchasesBatch(
   uid: string,
-  purchases: PurchaseRecord[],
-  localStoreId = 'primary'
+  purchases: PurchaseRecord[]
 ) {
   if (purchases.length === 0) return;
-  const fsStoreId = toFirestoreStoreId(uid, localStoreId);
+  const fsStoreId = uid; // Canonical shared warehouse stored under primary store
   const path = `stores/${fsStoreId}/purchases`;
   try {
     const batch = writeBatch(db);
     for (const p of purchases) {
+      purchaseFsStoreMap.set(p.id, fsStoreId);
       batch.set(
         doc(db, 'stores', fsStoreId, 'purchases', p.id),
         sanitizePurchasePayload(uid, p)
@@ -572,13 +630,13 @@ export async function syncPurchasesBatch(
 
 export async function deletePurchaseDoc(
   uid: string,
-  purchaseId: string,
-  localStoreId = 'primary'
+  purchaseId: string
 ) {
-  const fsStoreId = toFirestoreStoreId(uid, localStoreId);
+  const fsStoreId = purchaseFsStoreMap.get(purchaseId) ?? uid;
   const path = `stores/${fsStoreId}/purchases/${purchaseId}`;
   try {
     await deleteDoc(doc(db, 'stores', fsStoreId, 'purchases', purchaseId));
+    purchaseFsStoreMap.delete(purchaseId);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -586,47 +644,68 @@ export async function deletePurchaseDoc(
 
 export async function updatePurchasesBatch(
   uid: string,
-  purchases: PurchaseRecord[],
-  localStoreId = 'primary'
+  purchases: PurchaseRecord[]
 ) {
   if (purchases.length === 0) return;
-  const fsStoreId = toFirestoreStoreId(uid, localStoreId);
-  const path = `stores/${fsStoreId}/purchases`;
-  try {
-    const batch = writeBatch(db);
-    for (const p of purchases) {
-      batch.update(doc(db, 'stores', fsStoreId, 'purchases', p.id), {
-        date: p.date,
-        productName: p.productName.trim().slice(0, 100),
-        quantity: Math.max(1, Math.round(Number(p.quantity) || 1)),
-        unitPrice: Math.max(0, Math.round(Number(p.unitPrice) || 0)),
-        totalAmount: Math.max(0, Math.round(Number(p.totalAmount) || 0)),
-        supplier: (p.supplier || '').trim().slice(0, 100),
-        memo: (p.memo || '').trim().slice(0, 200),
-      });
+  const byFsStore = new Map<string, PurchaseRecord[]>();
+  for (const p of purchases) {
+    const targetFsId = purchaseFsStoreMap.get(p.id) ?? uid;
+    const list = byFsStore.get(targetFsId) ?? [];
+    list.push(p);
+    byFsStore.set(targetFsId, list);
+  }
+
+  for (const [fsStoreId, list] of byFsStore.entries()) {
+    const path = `stores/${fsStoreId}/purchases`;
+    try {
+      const batch = writeBatch(db);
+      for (const p of list) {
+        const resolved = resolvePurchaseAmounts(p);
+        batch.update(doc(db, 'stores', fsStoreId, 'purchases', p.id), {
+          date: p.date,
+          productName: p.productName.trim().slice(0, 100),
+          quantity: Math.max(1, resolved.quantity || 1),
+          unitPrice: Math.max(0, resolved.unitPrice),
+          supplyAmount: Math.max(0, resolved.supplyAmount),
+          vatAmount: Math.max(0, resolved.vatAmount),
+          totalAmount: Math.max(0, resolved.totalAmount),
+          vatIncluded: Boolean(resolved.vatIncluded),
+          supplier: (p.supplier || '').trim().slice(0, 100),
+          memo: (p.memo || '').trim().slice(0, 200),
+        });
+      }
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
     }
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
 export async function deletePurchasesBatch(
   uid: string,
-  purchaseIds: string[],
-  localStoreId = 'primary'
+  purchaseIds: string[]
 ) {
   if (purchaseIds.length === 0) return;
-  const fsStoreId = toFirestoreStoreId(uid, localStoreId);
-  const path = `stores/${fsStoreId}/purchases`;
-  try {
-    const batch = writeBatch(db);
-    for (const id of purchaseIds) {
-      batch.delete(doc(db, 'stores', fsStoreId, 'purchases', id));
+  const byFsStore = new Map<string, string[]>();
+  for (const id of purchaseIds) {
+    const targetFsId = purchaseFsStoreMap.get(id) ?? uid;
+    const list = byFsStore.get(targetFsId) ?? [];
+    list.push(id);
+    byFsStore.set(targetFsId, list);
+  }
+
+  for (const [fsStoreId, ids] of byFsStore.entries()) {
+    const path = `stores/${fsStoreId}/purchases`;
+    try {
+      const batch = writeBatch(db);
+      for (const id of ids) {
+        batch.delete(doc(db, 'stores', fsStoreId, 'purchases', id));
+        purchaseFsStoreMap.delete(id);
+      }
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, path);
     }
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 

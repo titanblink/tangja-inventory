@@ -67,11 +67,13 @@ service cloud.firestore {
     function isValidPurchase(data) {
       return data.keys().hasAll([
           'ownerId', 'date', 'productName', 'quantity', 'unitPrice',
-          'totalAmount', 'supplier', 'source', 'memo', 'createdAt'
+          'supplyAmount', 'vatAmount', 'totalAmount', 'vatIncluded',
+          'supplier', 'source', 'memo', 'createdAt'
         ])
         && data.keys().hasOnly([
           'ownerId', 'date', 'productName', 'quantity', 'unitPrice',
-          'totalAmount', 'supplier', 'source', 'memo', 'createdAt'
+          'supplyAmount', 'vatAmount', 'totalAmount', 'vatIncluded',
+          'supplier', 'source', 'memo', 'createdAt'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
@@ -79,7 +81,10 @@ service cloud.firestore {
         && data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 100
         && data.quantity is int && data.quantity >= 1 && data.quantity <= 1000000
         && data.unitPrice is int && data.unitPrice >= 0 && data.unitPrice <= 100000000
+        && data.supplyAmount is int && data.supplyAmount >= 0 && data.supplyAmount <= 1000000000
+        && data.vatAmount is int && data.vatAmount >= 0 && data.vatAmount <= 1000000000
         && data.totalAmount is int && data.totalAmount >= 0 && data.totalAmount <= 1000000000
+        && data.vatIncluded is bool
         && data.supplier is string && data.supplier.size() <= 100
         && data.source in ['manual', 'invoice-scan']
         && data.memo is string && data.memo.size() <= 200
@@ -168,7 +173,9 @@ service cloud.firestore {
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'date', 'productName', 'quantity', 'unitPrice', 'totalAmount', 'supplier', 'memo'
+            'date', 'productName', 'quantity', 'unitPrice',
+            'supplyAmount', 'vatAmount', 'totalAmount', 'vatIncluded',
+            'supplier', 'memo'
           ]);
 
         allow delete: if isParentStoreOwner(storeId) && isValidId(purchaseId) && existing().ownerId == request.auth.uid;
