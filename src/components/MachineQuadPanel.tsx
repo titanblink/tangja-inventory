@@ -14,8 +14,11 @@ import type { MachineConfig, MachineSlot, SupplyLogItem } from '../types';
 import {
   formatKRW,
   formatNumber,
+  getSlotBaselineStatus,
   getSlotLiveMetrics,
+  isBaselineTargetMachineType,
   normalizeProductName,
+  type SlotBaselineState,
 } from '../utils/calculations';
 import { ImeTextInput } from './ImeTextInput';
 
@@ -83,6 +86,7 @@ export const MachineQuadPanel: React.FC<MachineQuadPanelProps> = ({
   const [supplyInputQty, setSupplyInputQty] = useState<string>('0');
   const [salePriceDrafts, setSalePriceDrafts] = useState<Record<number, string>>({});
   const [qtyDrafts, setQtyDrafts] = useState<Record<number, string>>({});
+  const [parDrafts, setParDrafts] = useState<Record<number, string>>({});
   const [pickedDrafts, setPickedDrafts] = useState<Record<number, string>>({});
   const [suppliedDrafts, setSuppliedDrafts] = useState<Record<number, string>>({});
   const [revenueDraft, setRevenueDraft] = useState<string | null>(null);
@@ -101,6 +105,7 @@ export const MachineQuadPanel: React.FC<MachineQuadPanelProps> = ({
     setPickedDrafts({});
     setSuppliedDrafts({});
     setQtyDrafts({});
+    setParDrafts({});
     setSalePriceDrafts({});
     setConfirmResetSlotIndex(null);
     setExchangeTargetSlot(null);
@@ -171,6 +176,23 @@ export const MachineQuadPanel: React.FC<MachineQuadPanelProps> = ({
     if (foundPrice !== undefined && foundPrice > 0) {
       setExchangeUnitPrice(String(foundPrice));
       setExchangeSalePrice(String(Math.round((foundPrice * 2) / 500) * 500));
+    }
+  };
+
+  const showBaselineComparison = isBaselineTargetMachineType(machine.type);
+
+  const getDarkBaselineBadgeClasses = (baselineState: SlotBaselineState) => {
+    switch (baselineState) {
+      case 'dispensed':
+        return 'bg-rose-500/20 text-rose-300 border-rose-500/50 font-bold';
+      case 'same':
+        return 'bg-slate-900 text-slate-300 border-slate-700 font-medium';
+      case 'excess':
+        return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40 font-semibold';
+      case 'unset':
+        return 'bg-amber-500/15 text-amber-300 border-amber-500/40 font-medium';
+      default:
+        return 'bg-slate-900 text-slate-400 border-slate-700 font-medium';
     }
   };
 
@@ -401,12 +423,27 @@ export const MachineQuadPanel: React.FC<MachineQuadPanelProps> = ({
             qtyDrafts[slot.slotIndex] !== undefined
               ? qtyDrafts[slot.slotIndex]
               : String(metrics.machineStock);
+          const slotPar = Math.max(0, Math.round(Number(slot.parLevel) || 0));
+          const parValue =
+            parDrafts[slot.slotIndex] !== undefined
+              ? parDrafts[slot.slotIndex]
+              : String(slotPar);
+          const hasSlotProduct = Boolean(cleanName || metrics.machineStock > 0);
+          const baseline = showBaselineComparison
+            ? getSlotBaselineStatus(metrics.machineStock, slotPar, hasSlotProduct)
+            : null;
 
           return (
             <div
               key={slot.slotIndex}
               className={`bg-slate-800 border rounded-xl p-4 flex flex-col justify-between gap-3.5 transition-colors ${
-                isSupplyOpen ? 'border-blue-500' : 'border-slate-700'
+                isSupplyOpen
+                  ? 'border-blue-500'
+                  : baseline?.state === 'dispensed'
+                    ? 'border-rose-500/70'
+                    : baseline?.state === 'excess'
+                      ? 'border-emerald-500/40'
+                      : 'border-slate-700'
               }`}
             >
               {/* Top Row: Slot Index + Top-Right Blue Badge (machineStock) & Linked warehouseStock Sub-text */}
@@ -481,6 +518,81 @@ export const MachineQuadPanel: React.FC<MachineQuadPanelProps> = ({
                   )}
                 </div>
               </div>
+
+              {/* 1종 / 4종 only: [현재 잔여 / 기준수량] Comparison & Inline Baseline Editor */}
+              {baseline && (
+                <div
+                  className={`rounded-lg border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs font-mono-num ${
+                    baseline.state === 'dispensed'
+                      ? 'bg-rose-950/35 border-rose-500/40'
+                      : baseline.state === 'excess'
+                        ? 'bg-emerald-950/25 border-emerald-500/35'
+                        : 'bg-slate-950/70 border-slate-700/80'
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-slate-400">잔여</span>
+                    <strong
+                      className={
+                        baseline.state === 'dispensed'
+                          ? 'text-rose-300 text-sm'
+                          : baseline.state === 'excess'
+                            ? 'text-emerald-300 text-sm'
+                            : 'text-white text-sm'
+                      }
+                    >
+                      {formatNumber(metrics.machineStock)}
+                    </strong>
+                    <span className="text-slate-500">/</span>
+                    <label
+                      htmlFor={`panel-par-${machine.id}-${slot.slotIndex}`}
+                      className="text-slate-400 cursor-pointer"
+                    >
+                      기준
+                    </label>
+                    <input
+                      id={`panel-par-${machine.id}-${slot.slotIndex}`}
+                      type="number"
+                      min={0}
+                      value={parValue}
+                      onFocus={(e) => e.target.select()}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setParDrafts((prev) => ({ ...prev, [slot.slotIndex]: raw }));
+                        if (raw !== '') {
+                          onUpdateSlot(slot.slotIndex, {
+                            parLevel: Math.max(0, Math.round(Number(raw) || 0)),
+                          });
+                        }
+                      }}
+                      onBlur={() => {
+                        setParDrafts((prev) => {
+                          const next = { ...prev };
+                          delete next[slot.slotIndex];
+                          return next;
+                        });
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      aria-label={`${slot.slotIndex}번 칸 기준수량`}
+                      className="w-12 px-1.5 py-0.5 text-center text-xs font-bold text-white bg-slate-900 border border-slate-600 hover:border-blue-400 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                    <span className="text-slate-400">개</span>
+                  </div>
+
+                  <span
+                    className={`inline-flex items-center px-2 py-0.5 text-[11px] rounded border whitespace-nowrap font-sans ${getDarkBaselineBadgeClasses(
+                      baseline.state
+                    )}`}
+                  >
+                    {baseline.badgeText}
+                  </span>
+                </div>
+              )}
 
               {/* Product Name Input (IME Safe) */}
               <div>

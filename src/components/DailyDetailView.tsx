@@ -17,9 +17,12 @@ import {
   formatMachineLabel,
   formatNumber,
   getKnownProductNames,
+  getSlotBaselineStatus,
   getSlotLiveMetrics,
   getWeekdayKo,
+  isBaselineTargetMachineType,
   lookupProductUnitPrice,
+  type SlotBaselineState,
 } from '../utils/calculations';
 import { ImeTextInput } from './ImeTextInput';
 
@@ -52,6 +55,7 @@ interface DailyDetailViewProps {
   onSelectDate: (nextDate: string) => void;
   onUpdateMachineRevenue: (dateStr: string, machineId: number, amount: number) => void;
   onChangeMachineType: (machineId: number, newType: MachineType) => void;
+  onUpdateSlotParLevel: (machineId: number, slotIndex: number, nextParLevel: number) => void;
   onAddSupplyLog: (dateStr: string, item: Omit<SupplyLogItem, 'id'>) => void;
   onApplyQuantitySettlement: (
     dateStr: string,
@@ -98,6 +102,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
   onSelectDate,
   onUpdateMachineRevenue,
   onChangeMachineType,
+  onUpdateSlotParLevel,
   onAddSupplyLog,
   onApplyQuantitySettlement,
   onApplyBatchQuantitySettlement,
@@ -109,6 +114,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
 }) => {
   const [showInactive, setShowInactive] = useState(false);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [parDrafts, setParDrafts] = useState<Record<string, string>>({});
 
   const activeMachines = useMemo(
     () =>
@@ -278,8 +284,27 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
   };
 
   const isQuadMachine = selectedMachine?.type === 'quad';
+  const isBaselineMachine = isBaselineTargetMachineType(selectedMachine?.type);
   const showSlotDropdown =
     selectedMachine?.type === 'rotating' || selectedMachine?.type === 'locker';
+  const storeScopeKey = state.activeStoreId || 'primary';
+  const getParDraftKey = (machineId: number, slotIndex: number) =>
+    `${storeScopeKey}::${machineId}::${slotIndex}`;
+
+  const getBaselineBadgeClasses = (baselineState: SlotBaselineState) => {
+    switch (baselineState) {
+      case 'dispensed':
+        return 'bg-rose-100 text-rose-800 border-rose-300 font-bold';
+      case 'same':
+        return 'bg-slate-100 text-slate-600 border-slate-200 font-medium';
+      case 'excess':
+        return 'bg-emerald-50 text-emerald-700 border-emerald-200 font-semibold';
+      case 'unset':
+        return 'bg-amber-50 text-amber-700 border-amber-200 font-medium';
+      default:
+        return 'bg-slate-100 text-slate-500 border-slate-200 font-medium';
+    }
+  };
 
   const selectedSlot =
     selectedMachine?.slots.find((s) => s.slotIndex === selectedSlotIndex) ??
@@ -1043,30 +1068,114 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                         dispenseAmount,
                         initialAmount,
                       } = item;
+                      const slotPar = Math.max(0, Math.round(Number(slot.parLevel) || 0));
+                      const hasSlotProduct = Boolean(
+                        slot.productName.trim() || draft.productName.trim() || slotStock > 0
+                      );
+                      const baseline = getSlotBaselineStatus(
+                        slotStock,
+                        slotPar,
+                        hasSlotProduct
+                      );
+                      const expectedBaseline =
+                        slotPar > 0 && (rep > 0 || disp > 0)
+                          ? getSlotBaselineStatus(expectedRemaining, slotPar, true)
+                          : null;
+                      const parKey = getParDraftKey(selectedMachine.id, slot.slotIndex);
+
                       return (
                         <div
                           key={slot.slotIndex}
-                          className="border border-slate-200 rounded-xl p-3 bg-slate-50/50 space-y-2.5 min-w-0"
+                          className={`border rounded-xl p-3 space-y-2.5 min-w-0 transition-colors ${
+                            baseline.state === 'dispensed'
+                              ? 'border-rose-300 bg-rose-50/35'
+                              : baseline.state === 'excess'
+                                ? 'border-emerald-200 bg-emerald-50/20'
+                                : 'border-slate-200 bg-slate-50/50'
+                          }`}
                         >
-                          {/* Tier 1: Slot Header + Remaining Badge + Product Name */}
+                          {/* Tier 1: Slot Header + Baseline Status Badge + [잔여 / 기준] + Product Name */}
                           <div className="space-y-1.5">
                             <div className="flex items-center justify-between gap-1.5">
                               <span className="text-xs font-bold text-slate-900 whitespace-nowrap">
                                 {slot.slotIndex}번 칸
                               </span>
-                              <span className="text-[11px] font-mono-num text-slate-500 whitespace-nowrap">
-                                잔여{' '}
-                                <strong className="text-slate-900">
-                                  {formatNumber(slotStock)}개
-                                </strong>
-                                {matchedInv && (
-                                  <span className="text-slate-400">
-                                    {' '}
-                                    · 보관 {formatNumber(matchedInv.warehouseQty)}
-                                  </span>
-                                )}
+                              <span
+                                className={`inline-flex items-center px-1.5 py-0.5 text-[10px] rounded border whitespace-nowrap ${getBaselineBadgeClasses(
+                                  baseline.state
+                                )}`}
+                              >
+                                {baseline.badgeText}
                               </span>
                             </div>
+
+                            <div className="flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg bg-white border border-slate-200/90 text-[11px] font-mono-num">
+                              <div className="flex items-center gap-1 min-w-0">
+                                <span className="text-slate-500 shrink-0">잔여</span>
+                                <strong
+                                  className={`text-xs ${
+                                    baseline.state === 'dispensed'
+                                      ? 'text-rose-700'
+                                      : baseline.state === 'excess'
+                                        ? 'text-emerald-700'
+                                        : 'text-slate-900'
+                                  }`}
+                                >
+                                  {formatNumber(slotStock)}
+                                </strong>
+                                <span className="text-slate-300">/</span>
+                                <label
+                                  htmlFor={`quad-par-${selectedMachine.id}-${slot.slotIndex}`}
+                                  className="text-slate-500 shrink-0 cursor-pointer"
+                                >
+                                  기준
+                                </label>
+                                <input
+                                  id={`quad-par-${selectedMachine.id}-${slot.slotIndex}`}
+                                  type="number"
+                                  min={0}
+                                  value={
+                                    parDrafts[parKey] !== undefined
+                                      ? parDrafts[parKey]
+                                      : String(slotPar)
+                                  }
+                                  onFocus={(e) => e.target.select()}
+                                  onChange={(e) => {
+                                    const raw = e.target.value;
+                                    setParDrafts((prev) => ({ ...prev, [parKey]: raw }));
+                                    if (raw !== '') {
+                                      onUpdateSlotParLevel(
+                                        selectedMachine.id,
+                                        slot.slotIndex,
+                                        Math.max(0, Math.round(Number(raw) || 0))
+                                      );
+                                    }
+                                  }}
+                                  onBlur={() => {
+                                    setParDrafts((prev) => {
+                                      const next = { ...prev };
+                                      delete next[parKey];
+                                      return next;
+                                    });
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      e.currentTarget.blur();
+                                    }
+                                  }}
+                                  aria-label={`${slot.slotIndex}번 칸 기준수량`}
+                                  className="w-11 px-1 py-0.5 text-center text-xs font-bold text-slate-900 bg-slate-50 hover:bg-blue-50/50 border border-slate-200 hover:border-blue-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white"
+                                />
+                                <span className="text-slate-500">개</span>
+                              </div>
+                              {matchedInv && (
+                                <span className="text-[10px] text-slate-400 shrink-0">
+                                  보관 {formatNumber(matchedInv.warehouseQty)}
+                                </span>
+                              )}
+                            </div>
+
                             <ImeTextInput
                               value={draft.productName}
                               onChangeValue={(val) =>
@@ -1122,17 +1231,38 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                   />
                                 </div>
                               </div>
-                              <div className="flex items-center justify-between text-[11px] font-mono-num text-slate-500">
+                              <div className="flex items-center justify-between gap-1.5 text-[11px] font-mono-num text-slate-500">
                                 <span>예상 잔여</span>
-                                <strong
-                                  className={
-                                    expectedRemaining < 0
-                                      ? 'text-rose-600'
-                                      : 'text-emerald-700'
-                                  }
-                                >
-                                  {formatNumber(expectedRemaining)}개
-                                </strong>
+                                <div className="text-right">
+                                  <strong
+                                    className={
+                                      expectedRemaining < 0
+                                        ? 'text-rose-600'
+                                        : 'text-emerald-700'
+                                    }
+                                  >
+                                    {formatNumber(expectedRemaining)}개
+                                  </strong>
+                                  {expectedBaseline && (
+                                    <span
+                                      className={`ml-1 text-[10px] ${
+                                        expectedBaseline.state === 'dispensed'
+                                          ? 'text-rose-600'
+                                          : expectedBaseline.state === 'same'
+                                            ? 'text-slate-500'
+                                            : 'text-emerald-700'
+                                      }`}
+                                    >
+                                      (
+                                      {expectedBaseline.state === 'same'
+                                        ? '기준 동일'
+                                        : expectedBaseline.state === 'dispensed'
+                                          ? `출고 ${expectedBaseline.diff}`
+                                          : `초과 +${expectedBaseline.diff}`}
+                                      )
+                                    </span>
+                                  )}
+                                </div>
                               </div>
                             </div>
                           ) : (
@@ -1272,6 +1402,120 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                 </>
               ) : (
                 <>
+                  {/* 1종 (single) only: Baseline Quantity & Dispense Status Card */}
+                  {isBaselineMachine &&
+                    selectedMachine &&
+                    selectedSlot &&
+                    (() => {
+                      const slotPar = Math.max(
+                        0,
+                        Math.round(Number(selectedSlot.parLevel) || 0)
+                      );
+                      const hasProduct = Boolean(
+                        selectedSlot.productName.trim() ||
+                          productName.trim() ||
+                          selectedSlotStock > 0
+                      );
+                      const baseline = getSlotBaselineStatus(
+                        selectedSlotStock,
+                        slotPar,
+                        hasProduct
+                      );
+                      const parKey = getParDraftKey(
+                        selectedMachine.id,
+                        selectedSlot.slotIndex
+                      );
+
+                      return (
+                        <div
+                          className={`rounded-xl border px-3.5 py-3 space-y-2 transition-colors ${
+                            baseline.state === 'dispensed'
+                              ? 'border-rose-300 bg-rose-50/50'
+                              : baseline.state === 'excess'
+                                ? 'border-emerald-200 bg-emerald-50/30'
+                                : 'border-slate-200 bg-slate-50/60'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-slate-700">
+                              1종 기준수량 · 출고 상태
+                            </span>
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 text-[11px] rounded-md border ${getBaselineBadgeClasses(
+                                baseline.state
+                              )}`}
+                            >
+                              {baseline.badgeText}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-slate-200/90 rounded-lg px-3 py-2 font-mono-num">
+                            <div className="flex items-center gap-1.5 text-xs">
+                              <span className="text-slate-500">현재 잔여</span>
+                              <strong
+                                className={`text-sm ${
+                                  baseline.state === 'dispensed'
+                                    ? 'text-rose-700'
+                                    : baseline.state === 'excess'
+                                      ? 'text-emerald-700'
+                                      : 'text-slate-900'
+                                }`}
+                              >
+                                {formatNumber(selectedSlotStock)}개
+                              </strong>
+                              <span className="text-slate-300 mx-0.5">/</span>
+                              <label
+                                htmlFor={`single-par-${selectedMachine.id}-${selectedSlot.slotIndex}`}
+                                className="text-slate-500 cursor-pointer"
+                              >
+                                기준수량
+                              </label>
+                              <input
+                                id={`single-par-${selectedMachine.id}-${selectedSlot.slotIndex}`}
+                                type="number"
+                                min={0}
+                                value={
+                                  parDrafts[parKey] !== undefined
+                                    ? parDrafts[parKey]
+                                    : String(slotPar)
+                                }
+                                onFocus={(e) => e.target.select()}
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  setParDrafts((prev) => ({ ...prev, [parKey]: raw }));
+                                  if (raw !== '') {
+                                    onUpdateSlotParLevel(
+                                      selectedMachine.id,
+                                      selectedSlot.slotIndex,
+                                      Math.max(0, Math.round(Number(raw) || 0))
+                                    );
+                                  }
+                                }}
+                                onBlur={() => {
+                                  setParDrafts((prev) => {
+                                    const next = { ...prev };
+                                    delete next[parKey];
+                                    return next;
+                                  });
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    e.currentTarget.blur();
+                                  }
+                                }}
+                                aria-label="1종 기준수량"
+                                className="w-14 px-1.5 py-0.5 text-center text-sm font-bold text-slate-900 bg-slate-50 hover:bg-blue-50/50 border border-slate-200 hover:border-blue-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white"
+                              />
+                              <span className="text-slate-600">개</span>
+                            </div>
+                            <span className="text-[11px] text-slate-400 font-sans">
+                              클릭 즉시 수정 · 자동 저장
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
                   {/* Single / Rotating / Locker Single-Slot Form */}
                   <div>
                     <div className="flex items-center justify-between gap-2 mb-1">
@@ -1432,6 +1676,17 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                           <span className="block text-[10px] text-slate-400">
                             ({formatNumber(selectedSlotStock)} + {formatNumber(replenishQtyNum)} -{' '}
                             {formatNumber(dispenseQtyNum)})
+                            {isBaselineMachine &&
+                              selectedSlot &&
+                              (replenishQtyNum > 0 || dispenseQtyNum > 0) &&
+                              Math.round(Number(selectedSlot.parLevel) || 0) > 0 && (() => {
+                                const expectedStatus = getSlotBaselineStatus(
+                                  expectedSettlementRemaining,
+                                  Math.round(Number(selectedSlot.parLevel) || 0),
+                                  true
+                                );
+                                return ` · ${expectedStatus.badgeText}`;
+                              })()}
                           </span>
                         </div>
                       </div>

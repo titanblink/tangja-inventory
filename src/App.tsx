@@ -1308,6 +1308,20 @@ export default function App() {
     }
   };
 
+  const handleUpdateSlotParLevel = (
+    machineId: number,
+    slotIndex: number,
+    nextParLevel: number
+  ) => {
+    const cleanPar = Math.max(0, Math.round(Number(nextParLevel) || 0));
+    handleUpdateMachine(machineId, (m) => ({
+      ...m,
+      slots: m.slots.map((s) =>
+        s.slotIndex === slotIndex ? { ...s, parLevel: cleanPar } : s
+      ),
+    }));
+  };
+
   const handleAdjustMachineCount = (delta: number) => {
     const storeId = activeStoreIdRef.current;
     let addedMachine: MachineConfig | null = null;
@@ -2606,6 +2620,7 @@ export default function App() {
             onSelectDate={handleSelectDate}
             onUpdateMachineRevenue={handleUpdateMachineRevenue}
             onChangeMachineType={handleChangeMachineType}
+            onUpdateSlotParLevel={handleUpdateSlotParLevel}
             onAddSupplyLog={handleAddSupplyLog}
             onApplyQuantitySettlement={handleApplyQuantitySettlement}
             onApplyBatchQuantitySettlement={handleApplyBatchQuantitySettlement}
