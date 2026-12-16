@@ -173,76 +173,8 @@ export function getSlotLiveMetrics(slot: MachineSlot, activeDate: string) {
   };
 }
 
-export type SlotBaselineState = 'empty' | 'unset' | 'dispensed' | 'same' | 'excess';
-
-export interface SlotBaselineStatus {
-  state: SlotBaselineState;
-  currentQty: number;
-  baselineQty: number;
-  diff: number;
-  badgeText: string;
-}
-
 export function isBaselineTargetMachineType(type?: MachineType): boolean {
   return type === 'single' || type === 'quad';
-}
-
-export function getSlotBaselineStatus(
-  quantity: number,
-  parLevel: number,
-  hasProduct = true
-): SlotBaselineStatus {
-  const currentQty = Math.max(0, Math.round(Number(quantity) || 0));
-  const baselineQty = Math.max(0, Math.round(Number(parLevel) || 0));
-  const diff = currentQty - baselineQty;
-
-  if (!hasProduct && currentQty === 0) {
-    return {
-      state: 'empty',
-      currentQty,
-      baselineQty,
-      diff,
-      badgeText: baselineQty > 0 ? `빈 칸 · 기준 ${formatNumber(baselineQty)}개` : '빈 칸',
-    };
-  }
-
-  if (baselineQty <= 0) {
-    return {
-      state: 'unset',
-      currentQty,
-      baselineQty,
-      diff,
-      badgeText: '기준 미설정',
-    };
-  }
-
-  if (diff < 0) {
-    return {
-      state: 'dispensed',
-      currentQty,
-      baselineQty,
-      diff,
-      badgeText: `출고 발생 (${diff})`,
-    };
-  }
-
-  if (diff === 0) {
-    return {
-      state: 'same',
-      currentQty,
-      baselineQty,
-      diff: 0,
-      badgeText: '기준 동일 (변동 없음)',
-    };
-  }
-
-  return {
-    state: 'excess',
-    currentQty,
-    baselineQty,
-    diff,
-    badgeText: `기준 초과 (+${diff})`,
-  };
 }
 
 export function resolvePurchaseAmounts(

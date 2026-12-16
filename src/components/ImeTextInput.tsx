@@ -3,6 +3,7 @@ import React, { useEffect, useRef, useState } from 'react';
 interface ImeTextInputProps {
   value: string;
   onChangeValue: (next: string) => void;
+  onBlurCommit?: (currentVal: string) => void;
   placeholder?: string;
   required?: boolean;
   className?: string;
@@ -18,6 +19,7 @@ interface ImeTextInputProps {
 export const ImeTextInput: React.FC<ImeTextInputProps> = ({
   value,
   onChangeValue,
+  onBlurCommit,
   placeholder,
   required,
   className = '',
@@ -66,6 +68,7 @@ export const ImeTextInput: React.FC<ImeTextInputProps> = ({
     if (localValue !== value) {
       onChangeValue(localValue);
     }
+    onBlurCommit?.(localValue);
   };
 
   const filteredSuggestions =

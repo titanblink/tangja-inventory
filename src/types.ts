@@ -180,4 +180,20 @@ export interface InventoryProductEdit {
   warehouseQty: number;
 }
 
+export interface SlotDailyAutoSyncPayload {
+  machineId: number;
+  slotIndex: number;
+  productName: string;
+  unitPrice: number;
+  initialQty?: number;
+  replenishQty?: number;
+  dispenseQty?: number;
+  parLevel?: number;
+}
+
+export interface AutoSyncResult {
+  ok: boolean;
+  error?: string;
+}
+
 export type AppTab = 'diary' | 'day-detail' | 'machines' | 'inventory' | 'analytics';
