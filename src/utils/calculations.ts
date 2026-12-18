@@ -10,6 +10,7 @@ import type {
   ProductInventorySummary,
   PurchaseRecord,
   ReplenishmentAlert,
+  SlotProductHistoryEntry,
   StoreBranch,
   StoreMachineStockSummary,
   SupplyLogItem,
@@ -132,6 +133,7 @@ export function resizeMachineSlots(
         totalPicked: 0,
         todayPicked: 0,
         pickedDate: '',
+        productHistory: [],
       });
     }
   }
@@ -353,6 +355,7 @@ export function zeroOutAppStateRecords(raw: AppState, preferredStoreId?: string)
         todayPicked: 0,
         pickedDate: '',
         pickedHistory: {},
+        productHistory: [],
       })),
     })),
     purchases: [],
@@ -422,6 +425,12 @@ export function getKnownProductNames(state: AppState): string[] {
       for (const s of m.slots) {
         const n = normalizeProductName(s.productName);
         if (n) set.add(n);
+        if (Array.isArray(s.productHistory)) {
+          for (const h of s.productHistory) {
+            const hn = normalizeProductName(h.productName);
+            if (hn) set.add(hn);
+          }
+        }
       }
     }
   }
@@ -593,6 +602,142 @@ export function isAuditAdjustmentLog(log: Pick<SupplyLogItem, 'memo'>): boolean 
   return Boolean(log.memo && log.memo.startsWith(AUDIT_LOG_MEMO_PREFIX));
 }
 
+export function getSlotHistoryEntries(
+  slot: MachineSlot,
+  machineId: number,
+  dailyRecords: Record<string, DailyRecord>
+): SlotProductHistoryEntry[] {
+  if (
+    Array.isArray(slot.productHistory) &&
+    (slot.productHistory.length > 0 || !slot.productName.trim())
+  ) {
+    return [...slot.productHistory].sort((a, b) =>
+      a.startDate.localeCompare(b.startDate)
+    );
+  }
+
+  // Legacy fallback: reconstruct date-scoped history from chronological supplyLogs
+  const entries: SlotProductHistoryEntry[] = [];
+  let openEntry: SlotProductHistoryEntry | null = null;
+  let hadRecentReturn = false;
+
+  const sortedRecords = Object.values(dailyRecords || {}).sort((a, b) =>
+    a.date.localeCompare(b.date)
+  );
+
+  for (const rec of sortedRecords) {
+    for (const log of rec.supplyLogs || []) {
+      if (log.machineId !== machineId || log.slotIndex !== slot.slotIndex) continue;
+      if (log.type === 'recall') {
+        if (openEntry) {
+          openEntry.endDate = rec.date;
+          openEntry = null;
+        }
+        hadRecentReturn = false;
+        continue;
+      }
+      if (log.type === 'return') {
+        hadRecentReturn = true;
+        continue;
+      }
+      const logName = normalizeProductName(log.productName || '');
+      const logPrice = Math.max(0, Math.round(Number(log.unitPrice) || 0));
+      if (!openEntry) {
+        openEntry = {
+          id: `legacy-${rec.date}-${slot.slotIndex}-${entries.length}`,
+          startDate: rec.date,
+          productName: logName || normalizeProductName(slot.productName),
+          unitPrice: logPrice || Math.max(0, Math.round(Number(slot.unitPrice) || 0)),
+          parLevel: slot.parLevel,
+        };
+        entries.push(openEntry);
+      } else if (
+        hadRecentReturn &&
+        logName &&
+        openEntry.productName &&
+        logName.toLowerCase() !== openEntry.productName.toLowerCase()
+      ) {
+        openEntry.endDate = rec.date;
+        openEntry = {
+          id: `legacy-${rec.date}-${slot.slotIndex}-${entries.length}`,
+          startDate: rec.date,
+          productName: logName,
+          unitPrice: logPrice || Math.max(0, Math.round(Number(slot.unitPrice) || 0)),
+          parLevel: slot.parLevel,
+        };
+        entries.push(openEntry);
+      } else if (!openEntry.productName && logName) {
+        openEntry.productName = logName;
+      }
+      hadRecentReturn = false;
+    }
+  }
+
+  const slotCleanName = normalizeProductName(slot.productName);
+  if (slotCleanName && !openEntry) {
+    const fallbackStart =
+      entries.length > 0 ? entries[entries.length - 1].endDate || getTodayStr() : '2000-01-01';
+    entries.push({
+      id: `legacy-tail-${slot.slotIndex}-${entries.length}`,
+      startDate: fallbackStart,
+      productName: slotCleanName,
+      unitPrice: Math.max(0, Math.round(Number(slot.unitPrice) || 0)),
+      parLevel: slot.parLevel,
+    });
+  }
+
+  return entries.sort((a, b) => a.startDate.localeCompare(b.startDate));
+}
+
+export function resolveSlotHistoryForDate(
+  slot: MachineSlot,
+  machineId: number,
+  dailyRecords: Record<string, DailyRecord>,
+  dateStr: string
+): {
+  entry: SlotProductHistoryEntry | null;
+  productName: string;
+  unitPrice: number;
+  parLevel: number;
+  startDate: string;
+  hasHistoryEntry: boolean;
+} {
+  const entries = getSlotHistoryEntries(slot, machineId, dailyRecords);
+  const matching = entries.filter(
+    (e) => e.startDate <= dateStr && (!e.endDate || dateStr < e.endDate)
+  );
+  const active = matching.length > 0 ? matching[matching.length - 1] : null;
+  if (!active) {
+    return {
+      entry: null,
+      productName: '',
+      unitPrice: 0,
+      parLevel: 0,
+      startDate: '',
+      hasHistoryEntry: false,
+    };
+  }
+  return {
+    entry: active,
+    productName: active.productName,
+    unitPrice: Math.max(0, Math.round(Number(active.unitPrice) || 0)),
+    parLevel: Math.max(
+      0,
+      Math.round(Number(active.parLevel !== undefined ? active.parLevel : slot.parLevel) || 0)
+    ),
+    startDate: active.startDate,
+    hasHistoryEntry: true,
+  };
+}
+
+export function getLatestOpenHistoryEntry(
+  entries: SlotProductHistoryEntry[]
+): SlotProductHistoryEntry | null {
+  const open = entries.filter((e) => !e.endDate);
+  if (open.length === 0) return null;
+  return open[open.length - 1];
+}
+
 export interface BranchSlotStockState {
   balance: number;
   activeProductKey: string;
@@ -606,14 +751,16 @@ export interface BranchSlotStockState {
  * Deterministically reconstructs each machine slot's remaining stock from
  * chronological dailyRecords logs (initial + supply - dispense - return/recall),
  * tracking per-product balances so stale/other-product counts never bleed into a slot.
+ * When `asOfDate` (YYYY-MM-DD) is provided, only logs on or before `asOfDate` are included.
  */
 export function computeBranchSlotStockMap(
-  branch: StoreBranch
+  branch: StoreBranch,
+  asOfDate?: string
 ): Map<string, BranchSlotStockState> {
   const slotMap = new Map<string, BranchSlotStockState>();
-  const sortedRecords = Object.values(branch.dailyRecords || {}).sort((a, b) =>
-    a.date.localeCompare(b.date)
-  );
+  const sortedRecords = Object.values(branch.dailyRecords || {})
+    .filter((rec) => !asOfDate || rec.date <= asOfDate)
+    .sort((a, b) => a.date.localeCompare(b.date));
 
   for (const rec of sortedRecords) {
     for (const log of rec.supplyLogs || []) {

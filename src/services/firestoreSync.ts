@@ -49,6 +49,29 @@ function sanitizeSlot(s: MachineConfig['slots'][number]) {
       }
     }
   }
+  const hasExplicitProductHistory = Array.isArray(s.productHistory);
+  const cleanProductHistory = hasExplicitProductHistory
+    ? s.productHistory!
+        .filter(
+          (h) =>
+            h &&
+            typeof h.startDate === 'string' &&
+            /^\d{4}-\d{2}-\d{2}$/.test(h.startDate)
+        )
+        .slice(-50)
+        .map((h) => ({
+          id: String(h.id || `hist-${h.startDate}`).slice(0, 64),
+          startDate: h.startDate,
+          ...(h.endDate && /^\d{4}-\d{2}-\d{2}$/.test(h.endDate)
+            ? { endDate: h.endDate }
+            : {}),
+          productName: String(h.productName || '').slice(0, 100),
+          unitPrice: Math.max(0, Math.round(Number(h.unitPrice) || 0)),
+          ...(h.parLevel !== undefined
+            ? { parLevel: Math.max(0, Math.round(Number(h.parLevel) || 0)) }
+            : {}),
+        }))
+    : undefined;
   return {
     slotIndex: Math.round(Number(s.slotIndex) || 1),
     productName: String(s.productName || '').slice(0, 100),
@@ -60,6 +83,7 @@ function sanitizeSlot(s: MachineConfig['slots'][number]) {
     todayPicked: Math.max(0, Math.round(Number(s.todayPicked) || 0)),
     pickedDate: String(s.pickedDate || '').slice(0, 10),
     pickedHistory: cleanHistory,
+    ...(cleanProductHistory !== undefined ? { productHistory: cleanProductHistory } : {}),
   };
 }
 

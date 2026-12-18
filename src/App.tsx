@@ -45,6 +45,7 @@ import type {
   MachineType,
   PurchaseRecord,
   SlotDailyAutoSyncPayload,
+  SlotProductHistoryEntry,
   StoreBranch,
   SupplyLogItem,
 } from './types';
@@ -53,6 +54,8 @@ import {
   computeBranchSlotStockMap,
   computeInventorySummaries,
   getAllStores,
+  getLatestOpenHistoryEntry,
+  getSlotHistoryEntries,
   getSlotLiveMetrics,
   getSlotStockFromLogs,
   getTodayStr,
@@ -62,6 +65,7 @@ import {
   normalizeProductName,
   resizeMachineSlots,
   resolvePurchaseAmounts,
+  resolveSlotHistoryForDate,
 } from './utils/calculations';
 
 const LOCAL_STORAGE_KEY = 'cranenote_state_v1';
@@ -689,76 +693,111 @@ export default function App() {
         if (!targetLog) return branch;
         deletedType = targetLog.type;
 
-        const isReturnLog = targetLog.type === 'return';
         const isRecallLog = targetLog.type === 'recall';
         const isDispenseLog = targetLog.type === 'dispense';
+        const nextSupplyLogs = existingRecord.supplyLogs.filter((l) => l.id !== logId);
+        updatedRecord = {
+          ...existingRecord,
+          supplyLogs: nextSupplyLogs,
+        };
+        const nextDailyRecords = {
+          ...branch.dailyRecords,
+          [dateStr]: updatedRecord,
+        };
+        const nextFullLogMap = computeBranchSlotStockMap({
+          ...branch,
+          dailyRecords: nextDailyRecords,
+        });
+
+        const hasRemainingRecallSameDay =
+          isRecallLog &&
+          nextSupplyLogs.some(
+            (l) =>
+              l.machineId === targetLog.machineId &&
+              l.slotIndex === targetLog.slotIndex &&
+              l.type === 'recall'
+          );
+
         const nextMachines = branch.machines.map((m) => {
           if (m.id !== targetLog.machineId) return m;
           updatedMachine = {
             ...m,
             slots: m.slots.map((s) => {
               if (s.slotIndex !== targetLog.slotIndex) return s;
-              const slotNameKey = normalizeProductName(s.productName).toLowerCase();
-              const logNameKey = normalizeProductName(targetLog.productName).toLowerCase();
-              if (slotNameKey && slotNameKey !== logNameKey) {
-                return s;
+
+              let nextHistory = getSlotHistoryEntries(s, m.id, branch.dailyRecords);
+              if (isRecallLog && !hasRemainingRecallSameDay) {
+                nextHistory = nextHistory.map((h) => {
+                  if (h.endDate !== dateStr) return h;
+                  const nextLater = nextHistory.find(
+                    (other) => other.startDate > h.startDate && other.startDate > dateStr
+                  );
+                  return {
+                    ...h,
+                    ...(nextLater ? { endDate: nextLater.startDate } : { endDate: undefined }),
+                  };
+                });
+                const sanitizedHistory = nextHistory.map(({ endDate, ...rest }) =>
+                  endDate ? { ...rest, endDate } : rest
+                );
+                nextHistory = sanitizedHistory;
               }
+
+              const latestOpen = getLatestOpenHistoryEntry(nextHistory);
+              const nextProductName = latestOpen ? latestOpen.productName : '';
+              const nextUnitPrice = latestOpen ? latestOpen.unitPrice : 0;
+              const nextQty = nextProductName
+                ? getSlotStockFromLogs(nextFullLogMap, m.id, s.slotIndex, nextProductName)
+                : 0;
+
               if (isDispenseLog) {
+                const slotNameKey = normalizeProductName(s.productName).toLowerCase();
+                const logNameKey = normalizeProductName(targetLog.productName).toLowerCase();
                 const metrics = getSlotLiveMetrics(s, dateStr);
-                const nextDatePicked = Math.max(0, metrics.todayPicked - targetLog.quantity);
-                const nextHistory = {
-                  ...(s.pickedHistory ??
-                    (s.pickedDate && s.todayPicked ? { [s.pickedDate]: s.todayPicked } : {})),
-                };
-                if (nextDatePicked > 0) {
-                  nextHistory[dateStr] = nextDatePicked;
-                } else {
-                  delete nextHistory[dateStr];
+                if (!slotNameKey || slotNameKey === logNameKey) {
+                  const nextDatePicked = Math.max(0, metrics.todayPicked - targetLog.quantity);
+                  const nextHistoryPicked = {
+                    ...(s.pickedHistory ??
+                      (s.pickedDate && s.todayPicked ? { [s.pickedDate]: s.todayPicked } : {})),
+                  };
+                  if (nextDatePicked > 0) {
+                    nextHistoryPicked[dateStr] = nextDatePicked;
+                  } else {
+                    delete nextHistoryPicked[dateStr];
+                  }
+                  return {
+                    ...s,
+                    productName: nextProductName,
+                    unitPrice: nextUnitPrice,
+                    quantity: nextQty,
+                    productHistory: nextHistory,
+                    todayPicked:
+                      s.pickedDate === dateStr || !s.pickedDate ? nextDatePicked : s.todayPicked,
+                    totalPicked: Math.max(
+                      nextDatePicked,
+                      metrics.totalPicked - targetLog.quantity
+                    ),
+                    pickedHistory: nextHistoryPicked,
+                  };
                 }
-                return {
-                  ...s,
-                  quantity: Math.max(0, (s.quantity || 0) + targetLog.quantity),
-                  todayPicked:
-                    s.pickedDate === dateStr || !s.pickedDate ? nextDatePicked : s.todayPicked,
-                  totalPicked: Math.max(
-                    nextDatePicked,
-                    metrics.totalPicked - targetLog.quantity
-                  ),
-                  pickedHistory: nextHistory,
-                };
               }
-              if (isRecallLog) {
-                return {
-                  ...s,
-                  productName: s.productName.trim() ? s.productName : targetLog.productName,
-                  unitPrice: s.unitPrice > 0 ? s.unitPrice : targetLog.unitPrice,
-                  quantity: Math.max(0, (s.quantity || 0) + targetLog.quantity),
-                };
-              }
+
               return {
                 ...s,
-                quantity: Math.max(
-                  0,
-                  (s.quantity || 0) + (isReturnLog ? targetLog.quantity : -targetLog.quantity)
-                ),
+                productName: nextProductName,
+                unitPrice: nextUnitPrice,
+                quantity: nextQty,
+                productHistory: nextHistory,
               };
             }),
           };
           return updatedMachine;
         });
 
-        updatedRecord = {
-          ...existingRecord,
-          supplyLogs: existingRecord.supplyLogs.filter((l) => l.id !== logId),
-        };
-
         return {
           ...branch,
           machines: nextMachines,
-          dailyRecords: {
-            ...branch.dailyRecords,
-            [dateStr]: updatedRecord,
-          },
+          dailyRecords: nextDailyRecords,
         };
       })
     );
@@ -795,52 +834,102 @@ export default function App() {
           return branch;
         }
 
-        const slotDeltaMap = new Map<string, number>();
         const dispenseRevertMap = new Map<string, number>();
         for (const log of logs) {
-          const isReturnLog = log.type === 'return' || log.type === 'recall';
-          const isDispenseLog = log.type === 'dispense';
-          const key = `${log.machineId}::${log.slotIndex}::${normalizeProductName(log.productName).toLowerCase()}`;
-          const delta = isReturnLog || isDispenseLog ? log.quantity : -log.quantity;
-          slotDeltaMap.set(key, (slotDeltaMap.get(key) ?? 0) + delta);
-          if (isDispenseLog) {
+          if (log.type === 'dispense') {
             const slotKey = `${log.machineId}::${log.slotIndex}`;
             dispenseRevertMap.set(slotKey, (dispenseRevertMap.get(slotKey) ?? 0) + log.quantity);
           }
         }
 
+        updatedRecord = {
+          ...existingRecord,
+          machineRevenues: {},
+          supplyLogs: [],
+        };
+        const nextDailyRecords = {
+          ...branch.dailyRecords,
+          [dateStr]: updatedRecord,
+        };
+        const nextFullLogMap = computeBranchSlotStockMap({
+          ...branch,
+          dailyRecords: nextDailyRecords,
+        });
+
         const nextMachines = branch.machines.map((m) => {
           let changed = false;
           const nextSlots = m.slots.map((s) => {
-            const key = `${m.id}::${s.slotIndex}::${normalizeProductName(s.productName).toLowerCase()}`;
-            const delta = slotDeltaMap.get(key) ?? 0;
+            const baseHistory = getSlotHistoryEntries(s, m.id, branch.dailyRecords);
+            const hasHistoryTouch = baseHistory.some(
+              (h) => h.startDate === dateStr || h.endDate === dateStr
+            );
             const dispenseRevert = dispenseRevertMap.get(`${m.id}::${s.slotIndex}`) ?? 0;
-            if (!delta && !dispenseRevert) return s;
+
+            const nextHistory = baseHistory
+              .filter((h) => {
+                if (h.startDate !== dateStr) return true;
+                // Keep entry only if later dates still have logs for it
+                const hasLaterLogs = Object.entries(nextDailyRecords).some(
+                  ([d, r]) =>
+                    d > dateStr &&
+                    (r.supplyLogs || []).some(
+                      (l) => l.machineId === m.id && l.slotIndex === s.slotIndex
+                    )
+                );
+                return hasLaterLogs;
+              })
+              .map((h) => {
+                if (h.endDate !== dateStr) return h;
+                const { endDate: _removed, ...rest } = h;
+                return rest;
+              });
+
+            const latestOpen = getLatestOpenHistoryEntry(nextHistory);
+            const nextProductName = latestOpen ? latestOpen.productName : '';
+            const nextUnitPrice = latestOpen ? latestOpen.unitPrice : 0;
+            const nextQty = nextProductName
+              ? getSlotStockFromLogs(nextFullLogMap, m.id, s.slotIndex, nextProductName)
+              : 0;
+
+            if (
+              nextQty === (s.quantity || 0) &&
+              nextProductName === s.productName &&
+              dispenseRevert === 0 &&
+              !hasHistoryTouch
+            ) {
+              return s;
+            }
             changed = true;
             if (dispenseRevert > 0) {
               const metrics = getSlotLiveMetrics(s, dateStr);
               const nextDatePicked = Math.max(0, metrics.todayPicked - dispenseRevert);
-              const nextHistory = {
+              const nextPickedHistory = {
                 ...(s.pickedHistory ??
                   (s.pickedDate && s.todayPicked ? { [s.pickedDate]: s.todayPicked } : {})),
               };
               if (nextDatePicked > 0) {
-                nextHistory[dateStr] = nextDatePicked;
+                nextPickedHistory[dateStr] = nextDatePicked;
               } else {
-                delete nextHistory[dateStr];
+                delete nextPickedHistory[dateStr];
               }
               return {
                 ...s,
-                quantity: Math.max(0, (s.quantity || 0) + delta),
+                productName: nextProductName,
+                unitPrice: nextUnitPrice,
+                quantity: nextQty,
+                productHistory: nextHistory,
                 todayPicked:
                   s.pickedDate === dateStr || !s.pickedDate ? nextDatePicked : s.todayPicked,
                 totalPicked: Math.max(nextDatePicked, metrics.totalPicked - dispenseRevert),
-                pickedHistory: nextHistory,
+                pickedHistory: nextPickedHistory,
               };
             }
             return {
               ...s,
-              quantity: Math.max(0, (s.quantity || 0) + delta),
+              productName: nextProductName,
+              unitPrice: nextUnitPrice,
+              quantity: nextQty,
+              productHistory: nextHistory,
             };
           });
           if (!changed) return m;
@@ -849,19 +938,10 @@ export default function App() {
           return updatedMachine;
         });
 
-        updatedRecord = {
-          ...existingRecord,
-          machineRevenues: {},
-          supplyLogs: [],
-        };
-
         return {
           ...branch,
           machines: nextMachines,
-          dailyRecords: {
-            ...branch.dailyRecords,
-            [dateStr]: updatedRecord,
-          },
+          dailyRecords: nextDailyRecords,
         };
       })
     );
@@ -928,22 +1008,61 @@ export default function App() {
   const handleUpdateSlotParLevel = (
     machineId: number,
     slotIndex: number,
-    nextParLevel: number
+    nextParLevel: number,
+    dateStr?: string
   ) => {
     const cleanPar = Math.max(0, Math.round(Number(nextParLevel) || 0));
+    const storeId = activeStoreIdRef.current;
     let didChange = false;
-    handleUpdateMachine(machineId, (m) => {
-      const target = m.slots.find((s) => s.slotIndex === slotIndex);
-      if (!target || target.parLevel === cleanPar) return m;
-      didChange = true;
-      return {
-        ...m,
-        slots: m.slots.map((s) =>
-          s.slotIndex === slotIndex ? { ...s, parLevel: cleanPar } : s
-        ),
-      };
-    });
+    let updatedMachine: MachineConfig | null = null;
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => ({
+        ...branch,
+        machines: branch.machines.map((m) => {
+          if (m.id !== machineId) return m;
+          const target = m.slots.find((s) => s.slotIndex === slotIndex);
+          if (!target) return m;
+
+          const baseHistory = getSlotHistoryEntries(target, machineId, branch.dailyRecords);
+          const targetEntry = dateStr
+            ? resolveSlotHistoryForDate(target, machineId, branch.dailyRecords, dateStr).entry
+            : getLatestOpenHistoryEntry(baseHistory);
+
+          const nextHistory = targetEntry
+            ? baseHistory.map((h) => (h.id === targetEntry.id ? { ...h, parLevel: cleanPar } : h))
+            : baseHistory;
+
+          const latestOpen = getLatestOpenHistoryEntry(nextHistory);
+          const shouldUpdateTopPar =
+            !dateStr || !targetEntry || (latestOpen && targetEntry.id === latestOpen.id);
+          const nextTopPar = shouldUpdateTopPar ? cleanPar : target.parLevel;
+
+          if (
+            nextTopPar === target.parLevel &&
+            JSON.stringify(nextHistory) === JSON.stringify(target.productHistory ?? [])
+          ) {
+            return m;
+          }
+
+          didChange = true;
+          updatedMachine = {
+            ...m,
+            slots: m.slots.map((s) =>
+              s.slotIndex === slotIndex
+                ? { ...s, parLevel: nextTopPar, productHistory: nextHistory }
+                : s
+            ),
+          };
+          return updatedMachine;
+        }),
+      }))
+    );
+
     if (didChange) {
+      if (user && updatedMachine) {
+        syncMachineDoc(user.uid, updatedMachine, storeId);
+      }
       showAutoSaved();
     }
   };
@@ -955,6 +1074,7 @@ export default function App() {
     const storeId = activeStoreIdRef.current;
     let updatedMachine: MachineConfig | null = null;
     let updatedRecord: DailyRecord | null = null;
+    const extraUpdatedLedgers: DailyRecord[] = [];
     let blockedError = '';
     let didMutate = false;
 
@@ -965,6 +1085,14 @@ export default function App() {
       const machine = branch?.machines.find((m) => m.id === payload.machineId);
       const slot = machine?.slots.find((s) => s.slotIndex === payload.slotIndex);
       if (!branch || !machine || !slot) return prev;
+
+      const baseHistory = getSlotHistoryEntries(slot, payload.machineId, branch.dailyRecords);
+      const dateHistory = resolveSlotHistoryForDate(
+        slot,
+        payload.machineId,
+        branch.dailyRecords,
+        dateStr
+      );
 
       const existingRecord = branch.dailyRecords[dateStr] ?? {
         date: dateStr,
@@ -983,16 +1111,18 @@ export default function App() {
         }
       }
 
-      const oldSlotName = normalizeProductName(slot.productName);
+      const oldSlotName = normalizeProductName(dateHistory.productName);
       const nextCleanName = normalizeProductName(payload.productName);
       const resolvedName = nextCleanName || oldSlotName;
       const resolvedNameKey = resolvedName.toLowerCase();
+      const placeholderKey = `${payload.machineId}번(${payload.slotIndex}칸) 제품`.toLowerCase();
 
       const isActiveCycleLog = (l: SupplyLogItem, idx: number) => {
         if (!isMatchingSlot(l) || idx <= lastCycleResetIdx) return false;
         if (l.type === 'recall' || l.type === 'return') return false;
         if (!oldSlotName && resolvedNameKey) {
-          return normalizeProductName(l.productName).toLowerCase() === resolvedNameKey;
+          const lk = normalizeProductName(l.productName).toLowerCase();
+          return lk === resolvedNameKey || lk === placeholderKey;
         }
         return true;
       };
@@ -1050,10 +1180,18 @@ export default function App() {
       const deltaSupply = targetSupply - prevSupplyQty;
       const deltaDispense = targetDispense - prevDispenseQty;
 
-      const prevLogMap = computeBranchSlotStockMap(branch);
-      const prevProductBalance = resolvedName
-        ? getSlotStockFromLogs(prevLogMap, payload.machineId, payload.slotIndex, resolvedName)
+      // Compute stock balance strictly up to `dateStr` (for accurate carryover & same-day editing)
+      const prevLogMap = computeBranchSlotStockMap(branch, dateStr);
+      const balanceLookupName =
+        oldSlotName && nextCleanName && oldSlotName.toLowerCase() !== nextCleanName.toLowerCase()
+          ? getSlotStockFromLogs(prevLogMap, payload.machineId, payload.slotIndex, nextCleanName) > 0
+            ? nextCleanName
+            : oldSlotName
+          : resolvedName;
+      const prevProductBalance = balanceLookupName
+        ? getSlotStockFromLogs(prevLogMap, payload.machineId, payload.slotIndex, balanceLookupName)
         : 0;
+
       const prevAuditNet = prevAuditInitQty - prevAuditDispenseQty;
       const currentStartingWithAudit = Math.max(
         0,
@@ -1079,16 +1217,69 @@ export default function App() {
           ? Math.max(0, Math.round(Number(payload.unitPrice) || 0))
           : autoPrice !== null
             ? autoPrice
-            : slot.unitPrice || 0;
+            : dateHistory.unitPrice || slot.unitPrice || 0;
       const nextParLevel =
         payload.parLevel !== undefined
           ? Math.max(0, Math.round(Number(payload.parLevel) || 0))
-          : slot.parLevel;
+          : dateHistory.hasHistoryEntry
+            ? dateHistory.parLevel
+            : slot.parLevel;
+
+      // Update date-scoped productHistory
+      let nextHistory: SlotProductHistoryEntry[] = [...baseHistory];
+      if (nextCleanName) {
+        if (dateHistory.entry) {
+          nextHistory = nextHistory.map((h) =>
+            h.id === dateHistory.entry!.id
+              ? {
+                  ...h,
+                  productName: nextCleanName,
+                  unitPrice: resolvedUnitPrice,
+                  parLevel: nextParLevel,
+                }
+              : h
+          );
+        } else {
+          const futureEntry = nextHistory.find((h) => h.startDate > dateStr);
+          nextHistory.push({
+            id: `hist-${dateStr}-${Date.now()}`,
+            startDate: dateStr,
+            ...(futureEntry ? { endDate: futureEntry.startDate } : {}),
+            productName: nextCleanName,
+            unitPrice: resolvedUnitPrice,
+            parLevel: nextParLevel,
+          });
+          nextHistory.sort((a, b) => a.startDate.localeCompare(b.startDate));
+        }
+      } else if (
+        dateHistory.entry &&
+        dateHistory.startDate === dateStr &&
+        targetInitial === 0 &&
+        targetSupply === 0 &&
+        targetDispense === 0 &&
+        targetAuditInit === 0 &&
+        targetAuditDispense === 0
+      ) {
+        nextHistory = nextHistory.filter((h) => h.id !== dateHistory.entry!.id);
+      }
+
+      const latestOpenEntry = getLatestOpenHistoryEntry(nextHistory);
+      const latestProductName = latestOpenEntry ? latestOpenEntry.productName : '';
+      const latestUnitPrice = latestOpenEntry ? latestOpenEntry.unitPrice : 0;
+      const latestParLevel = latestOpenEntry?.parLevel ?? nextParLevel;
+
+      const fullPrevLogMap = computeBranchSlotStockMap(branch);
+      const fullCurrentSlotBalance = latestProductName
+        ? getSlotStockFromLogs(fullPrevLogMap, payload.machineId, payload.slotIndex, latestProductName)
+        : 0;
 
       const nameChanged = nextCleanName !== oldSlotName;
-      const priceChanged = resolvedUnitPrice !== slot.unitPrice;
-      const parChanged = nextParLevel !== slot.parLevel;
-      const slotQtyOutOfSync = prevProductBalance !== (slot.quantity || 0);
+      const priceChanged = resolvedUnitPrice !== (dateHistory.entry ? dateHistory.unitPrice : slot.unitPrice);
+      const parChanged = nextParLevel !== (dateHistory.entry ? dateHistory.parLevel : slot.parLevel);
+      const historyChanged =
+        !Array.isArray(slot.productHistory) ||
+        JSON.stringify(baseHistory) !== JSON.stringify(nextHistory);
+      const slotQtyOutOfSync = fullCurrentSlotBalance !== (slot.quantity || 0);
       const hasQtyChange =
         deltaInitial !== 0 ||
         deltaSupply !== 0 ||
@@ -1096,7 +1287,14 @@ export default function App() {
         deltaAuditInit !== 0 ||
         deltaAuditDispense !== 0;
 
-      if (!hasQtyChange && !nameChanged && !priceChanged && !parChanged && !slotQtyOutOfSync) {
+      if (
+        !hasQtyChange &&
+        !nameChanged &&
+        !priceChanged &&
+        !parChanged &&
+        !historyChanged &&
+        !slotQtyOutOfSync
+      ) {
         return prev;
       }
 
@@ -1110,7 +1308,7 @@ export default function App() {
 
       if (inv !== undefined) {
         const effectiveCheckDelta =
-          nameChanged && resolvedName.toLowerCase() !== oldSlotName.toLowerCase()
+          nameChanged && oldSlotName && resolvedName.toLowerCase() !== oldSlotName.toLowerCase()
             ? totalOutflowAfter
             : netWarehouseDelta;
         if (effectiveCheckDelta > 0 && effectiveCheckDelta > inv.warehouseQty) {
@@ -1217,19 +1415,52 @@ export default function App() {
         updatedRecord = nextRecordCandidate;
       }
 
-      const nextBranchRecords = updatedRecord
-        ? { ...branch.dailyRecords, [dateStr]: updatedRecord }
-        : branch.dailyRecords;
+      // If renaming an active history entry's productName (e.g. typo fix), keep earlier logs in that cycle aligned
+      const patchedRecords: Record<string, DailyRecord> = {
+        ...branch.dailyRecords,
+        ...(updatedRecord ? { [dateStr]: updatedRecord } : {}),
+      };
+      if (
+        dateHistory.entry &&
+        oldSlotName &&
+        nextCleanName &&
+        oldSlotName !== nextCleanName
+      ) {
+        const cycleStart = dateHistory.entry.startDate;
+        const cycleEnd = dateHistory.entry.endDate;
+        for (const [dKey, rec] of Object.entries(patchedRecords)) {
+          if (dKey === dateStr) continue;
+          if (dKey < cycleStart || (cycleEnd && dKey >= cycleEnd)) continue;
+          let recChanged = false;
+          const renamedLogs = (rec.supplyLogs || []).map((l) => {
+            if (
+              l.machineId === payload.machineId &&
+              l.slotIndex === payload.slotIndex &&
+              normalizeProductName(l.productName).toLowerCase() === oldSlotName.toLowerCase()
+            ) {
+              recChanged = true;
+              return { ...l, productName: nextCleanName };
+            }
+            return l;
+          });
+          if (recChanged) {
+            const updatedOther = { ...rec, supplyLogs: renamedLogs };
+            patchedRecords[dKey] = updatedOther;
+            extraUpdatedLedgers.push(updatedOther);
+          }
+        }
+      }
+
       const nextLogMap = computeBranchSlotStockMap({
         ...branch,
-        dailyRecords: nextBranchRecords,
+        dailyRecords: patchedRecords,
       });
-      const nextMachineStock = resolvedName
+      const nextMachineStock = latestProductName
         ? getSlotStockFromLogs(
             nextLogMap,
             payload.machineId,
             payload.slotIndex,
-            resolvedName
+            latestProductName
           )
         : 0;
       const totalDispenseDelta = deltaDispense + deltaAuditDispense;
@@ -1243,34 +1474,36 @@ export default function App() {
             if (s.slotIndex !== payload.slotIndex) return s;
             if (totalDispenseDelta !== 0) {
               const nextDatePicked = Math.max(0, metrics.todayPicked + totalDispenseDelta);
-              const baseHistory = {
+              const basePickedHistory = {
                 ...(s.pickedHistory ??
                   (s.pickedDate && s.todayPicked ? { [s.pickedDate]: s.todayPicked } : {})),
               };
               if (nextDatePicked > 0) {
-                baseHistory[dateStr] = nextDatePicked;
+                basePickedHistory[dateStr] = nextDatePicked;
               } else {
-                delete baseHistory[dateStr];
+                delete basePickedHistory[dateStr];
               }
               return {
                 ...s,
-                productName: nextCleanName,
-                unitPrice: resolvedUnitPrice,
+                productName: latestProductName,
+                unitPrice: latestUnitPrice,
                 quantity: nextMachineStock,
-                parLevel: nextParLevel,
+                parLevel: latestParLevel,
+                productHistory: nextHistory,
                 salePrice: metrics.salePrice,
                 todayPicked: nextDatePicked,
                 totalPicked: Math.max(nextDatePicked, metrics.totalPicked + totalDispenseDelta),
                 pickedDate: nextDatePicked > 0 ? dateStr : s.pickedDate || '',
-                pickedHistory: baseHistory,
+                pickedHistory: basePickedHistory,
               };
             }
             return {
               ...s,
-              productName: nextCleanName,
-              unitPrice: resolvedUnitPrice,
+              productName: latestProductName,
+              unitPrice: latestUnitPrice,
               quantity: nextMachineStock,
-              parLevel: nextParLevel,
+              parLevel: latestParLevel,
+              productHistory: nextHistory,
             };
           });
           updatedMachine = { ...m, slots: nextSlots };
@@ -1280,12 +1513,7 @@ export default function App() {
         return {
           ...b,
           machines: nextMachines,
-          dailyRecords: updatedRecord
-            ? {
-                ...b.dailyRecords,
-                [dateStr]: updatedRecord,
-              }
-            : b.dailyRecords,
+          dailyRecords: patchedRecords,
         };
       });
     });
@@ -1298,6 +1526,9 @@ export default function App() {
       if (user) {
         if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
         if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
+        for (const extraRec of extraUpdatedLedgers) {
+          syncDailyLedgerDoc(user.uid, extraRec, storeId);
+        }
       }
       showAutoSaved();
     }
@@ -1323,33 +1554,42 @@ export default function App() {
         const slot = machine?.slots.find((s) => s.slotIndex === slotIndex);
         if (!machine || !slot) return branch;
 
-        const oldName = normalizeProductName(slot.productName);
+        const baseHistory = getSlotHistoryEntries(slot, machineId, branch.dailyRecords);
+        const dateHistory = resolveSlotHistoryForDate(
+          slot,
+          machineId,
+          branch.dailyRecords,
+          dateStr
+        );
+        const oldName = normalizeProductName(dateHistory.productName || slot.productName);
         const oldUnitPrice = Math.max(
           0,
           Math.round(
-            Number(slot.unitPrice) || (oldName ? lookupProductUnitPrice(oldName, prev) || 0 : 0)
+            Number(dateHistory.unitPrice) ||
+              Number(slot.unitPrice) ||
+              (oldName ? lookupProductUnitPrice(oldName, prev) || 0 : 0)
           )
         );
         const logProductName = oldName || `${machineId}번(${slotIndex}칸) 기존 제품`;
 
-        const nextMachines = branch.machines.map((m) => {
-          if (m.id !== machineId) return m;
-          updatedMachine = {
-            ...m,
-            slots: m.slots.map((s) =>
-              s.slotIndex === slotIndex
-                ? {
-                    ...s,
-                    productName: '',
-                    quantity: 0,
-                    unitPrice: 0,
-                    salePrice: 0,
-                  }
-                : s
-            ),
-          };
-          return updatedMachine;
-        });
+        let nextHistory: SlotProductHistoryEntry[] = baseHistory;
+        if (dateHistory.entry) {
+          nextHistory = baseHistory.map((h) =>
+            h.id === dateHistory.entry!.id ? { ...h, endDate: dateStr } : h
+          );
+        } else if (oldName) {
+          nextHistory = [
+            ...baseHistory,
+            {
+              id: `hist-${dateStr}-${Date.now()}`,
+              startDate: dateStr,
+              endDate: dateStr,
+              productName: oldName,
+              unitPrice: oldUnitPrice,
+              parLevel: slot.parLevel,
+            },
+          ].sort((a, b) => a.startDate.localeCompare(b.startDate));
+        }
 
         let nextDailyRecords = branch.dailyRecords;
         if (cleanRecallQty > 0) {
@@ -1381,6 +1621,36 @@ export default function App() {
         } else {
           toastText = `${machineId}번(${slotIndex}칸)을 새 제품 입력 상태로 비웠습니다.`;
         }
+
+        const latestOpen = getLatestOpenHistoryEntry(nextHistory);
+        const fullLogMap = computeBranchSlotStockMap({
+          ...branch,
+          dailyRecords: nextDailyRecords,
+        });
+        const nextTopProductName = latestOpen ? latestOpen.productName : '';
+        const nextTopQty = nextTopProductName
+          ? getSlotStockFromLogs(fullLogMap, machineId, slotIndex, nextTopProductName)
+          : 0;
+
+        const nextMachines = branch.machines.map((m) => {
+          if (m.id !== machineId) return m;
+          updatedMachine = {
+            ...m,
+            slots: m.slots.map((s) =>
+              s.slotIndex === slotIndex
+                ? {
+                    ...s,
+                    productName: nextTopProductName,
+                    quantity: nextTopQty,
+                    unitPrice: latestOpen ? latestOpen.unitPrice : 0,
+                    salePrice: latestOpen ? s.salePrice : 0,
+                    productHistory: nextHistory,
+                  }
+                : s
+            ),
+          };
+          return updatedMachine;
+        });
 
         return {
           ...branch,
@@ -1776,13 +2046,35 @@ export default function App() {
           branch.machines = branch.machines.map((m) => {
             let changed = false;
             const nextSlots = m.slots.map((s) => {
-              if (normalizeProductName(s.productName).toLowerCase() !== origKey) return s;
-              if (s.productName === nextName && s.unitPrice === nextUnitPrice) return s;
+              const nameMatches = normalizeProductName(s.productName).toLowerCase() === origKey;
+              const historyMatches =
+                Array.isArray(s.productHistory) &&
+                s.productHistory.some(
+                  (h) => normalizeProductName(h.productName).toLowerCase() === origKey
+                );
+              if (!nameMatches && !historyMatches) return s;
+
+              const nextProductHistory = Array.isArray(s.productHistory)
+                ? s.productHistory.map((h) =>
+                    normalizeProductName(h.productName).toLowerCase() === origKey
+                      ? { ...h, productName: nextName, unitPrice: nextUnitPrice }
+                      : h
+                  )
+                : s.productHistory;
+              const historyUpdated =
+                JSON.stringify(nextProductHistory) !== JSON.stringify(s.productHistory);
+
+              if (
+                (!nameMatches || (s.productName === nextName && s.unitPrice === nextUnitPrice)) &&
+                !historyUpdated
+              ) {
+                return s;
+              }
               changed = true;
               return {
                 ...s,
-                productName: nextName,
-                unitPrice: nextUnitPrice,
+                ...(nameMatches ? { productName: nextName, unitPrice: nextUnitPrice } : {}),
+                productHistory: nextProductHistory,
               };
             });
             if (changed) {
@@ -2507,21 +2799,45 @@ export default function App() {
           if (m.id !== machineId) return m;
           updatedMachine = {
             ...m,
-            slots: m.slots.map((s) =>
-              s.slotIndex === slotIndex
-                ? {
-                    ...s,
+            slots: m.slots.map((s) => {
+              if (s.slotIndex !== slotIndex) return s;
+              const baseHistory = getSlotHistoryEntries(s, machineId, b.dailyRecords);
+              const dateEntry = resolveSlotHistoryForDate(
+                s,
+                machineId,
+                b.dailyRecords,
+                dateStr
+              ).entry;
+              let nextHistory = dateEntry
+                ? baseHistory.map((h) =>
+                    h.id === dateEntry.id ? { ...h, endDate: dateStr } : h
+                  )
+                : baseHistory;
+              if (cleanNew) {
+                nextHistory = [
+                  ...nextHistory,
+                  {
+                    id: `hist-${dateStr}-${Date.now()}`,
+                    startDate: dateStr,
                     productName: cleanNew,
-                    quantity: cleanNew ? cleanSupplyQty : 0,
                     unitPrice: resolvedNewUnitPrice,
-                    salePrice: resolvedNewSalePrice,
-                    todayPicked: 0,
-                    totalPicked: 0,
-                    pickedDate: cleanNew ? dateStr : '',
-                    pickedHistory: {},
-                  }
-                : s
-            ),
+                    parLevel: s.parLevel,
+                  },
+                ].sort((a, b2) => a.startDate.localeCompare(b2.startDate));
+              }
+              return {
+                ...s,
+                productName: cleanNew,
+                quantity: cleanNew ? cleanSupplyQty : 0,
+                unitPrice: resolvedNewUnitPrice,
+                salePrice: resolvedNewSalePrice,
+                todayPicked: 0,
+                totalPicked: 0,
+                pickedDate: cleanNew ? dateStr : '',
+                pickedHistory: {},
+                productHistory: nextHistory,
+              };
+            }),
           };
           return updatedMachine;
         });
@@ -2570,6 +2886,7 @@ export default function App() {
                     totalPicked: 0,
                     pickedDate: '',
                     pickedHistory: {},
+                    productHistory: [],
                   }
                 : s
             ),
@@ -2606,6 +2923,7 @@ export default function App() {
               totalPicked: 0,
               pickedDate: '',
               pickedHistory: {},
+              productHistory: [],
             })),
           };
           return updatedMachine;

@@ -1,5 +1,14 @@
 export type MachineType = 'single' | 'rotating' | 'quad' | 'locker';
 
+export interface SlotProductHistoryEntry {
+  id: string;
+  startDate: string; // 적용 시작일 (YYYY-MM-DD)
+  endDate?: string; // 교체/종료일 (YYYY-MM-DD, exclusive: 교체 당일부터 비활성)
+  productName: string;
+  unitPrice: number;
+  parLevel?: number;
+}
+
 export interface MachineSlot {
   slotIndex: number; // 1-based index: 1 for single/rotating, 1..4 for quad, 1..40 for locker
   productName: string;
@@ -11,6 +20,7 @@ export interface MachineSlot {
   todayPicked?: number; // 금일 뽑힌 횟수
   pickedDate?: string; // todayPicked 기준 날짜 (YYYY-MM-DD)
   pickedHistory?: Record<string, number>; // 날짜별(YYYY-MM-DD) 뽑힌 횟수 분리 저장
+  productHistory?: SlotProductHistoryEntry[]; // 날짜별 제품명·세팅 이력
 }
 
 export interface MachineConfig {

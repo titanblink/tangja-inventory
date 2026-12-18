@@ -64,7 +64,7 @@
         },
         "slots": {
           "type": "array",
-          "description": "Bounded list (<= 40) of machine slots including productName, quantity (machineStock), unitPrice, salePrice, parLevel, totalPicked, todayPicked, pickedDate, and pickedHistory."
+          "description": "Bounded list (<= 40) of machine slots including productName, quantity (machineStock), unitPrice, salePrice, parLevel, totalPicked, todayPicked, pickedDate, pickedHistory, and productHistory."
         },
         "updatedAt": {
           "type": "string",
