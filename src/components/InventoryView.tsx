@@ -10,6 +10,8 @@ import {
   X,
   AlertCircle,
   Pencil,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 import type {
   AppState,
@@ -737,12 +739,26 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [supplierSummaryMonth, setSupplierSummaryMonth] = useState<string>(() =>
     (focusedDate || getTodayStr()).slice(0, 7)
   );
+  const [expandedSuppliers, setExpandedSuppliers] = useState<Set<string>>(() => new Set());
+  const [supplierDetailScope, setSupplierDetailScope] = useState<Record<string, 'month' | 'all'>>({});
 
   useEffect(() => {
     if (focusedDate && focusedDate.length >= 7) {
       setSupplierSummaryMonth(focusedDate.slice(0, 7));
     }
   }, [focusedDate]);
+
+  const toggleSupplierExpand = (supplierKey: string) => {
+    setExpandedSuppliers((prev) => {
+      const next = new Set(prev);
+      if (next.has(supplierKey)) {
+        next.delete(supplierKey);
+      } else {
+        next.add(supplierKey);
+      }
+      return next;
+    });
+  };
 
   const supplierSummaries = useMemo(() => {
     const UNSPECIFIED = '거래처 미지정';
@@ -757,6 +773,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         totalCount: number;
         totalQty: number;
         totalAmount: number;
+        monthPurchases: PurchaseRecord[];
+        allPurchases: PurchaseRecord[];
       }
     >();
 
@@ -764,8 +782,9 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       const cleanSupplier = (p.supplier || '').trim();
       const isUnspecified = !cleanSupplier;
       const key = isUnspecified ? UNSPECIFIED : cleanSupplier;
-      const qty = Math.max(0, Number(p.quantity) || 0);
-      const amt = resolvePurchaseAmounts(p).totalAmount;
+      const resolved = resolvePurchaseAmounts(p);
+      const qty = resolved.quantity;
+      const amt = resolved.totalAmount;
       const inMonth = Boolean(supplierSummaryMonth) && p.date.startsWith(supplierSummaryMonth);
 
       const entry = map.get(key) ?? {
@@ -777,15 +796,19 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         totalCount: 0,
         totalQty: 0,
         totalAmount: 0,
+        monthPurchases: [],
+        allPurchases: [],
       };
 
       entry.totalCount += 1;
       entry.totalQty += qty;
       entry.totalAmount += amt;
+      entry.allPurchases.push(p);
       if (inMonth) {
         entry.monthCount += 1;
         entry.monthQty += qty;
         entry.monthAmount += amt;
+        entry.monthPurchases.push(p);
       }
 
       map.set(key, entry);
@@ -817,6 +840,48 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
     return { rows, grand };
   }, [state.purchases, supplierSummaryMonth]);
+
+  const groupPurchasesByDate = (items: PurchaseRecord[]) => {
+    const byDate = new Map<
+      string,
+      {
+        date: string;
+        items: Array<{
+          record: PurchaseRecord;
+          resolved: ReturnType<typeof resolvePurchaseAmounts>;
+        }>;
+        totalQty: number;
+        totalSupply: number;
+        totalVat: number;
+        totalAmount: number;
+      }
+    >();
+
+    for (const p of items) {
+      const resolved = resolvePurchaseAmounts(p);
+      const dateKey = p.date || '날짜 미지정';
+      const group = byDate.get(dateKey) ?? {
+        date: dateKey,
+        items: [],
+        totalQty: 0,
+        totalSupply: 0,
+        totalVat: 0,
+        totalAmount: 0,
+      };
+      group.items.push({ record: p, resolved });
+      group.totalQty += resolved.quantity;
+      group.totalSupply += resolved.supplyAmount;
+      group.totalVat += resolved.vatAmount;
+      group.totalAmount += resolved.totalAmount;
+      byDate.set(dateKey, group);
+    }
+
+    const groups = Array.from(byDate.values()).sort((a, b) => b.date.localeCompare(a.date));
+    for (const g of groups) {
+      g.items.sort((a, b) => (b.record.createdAt || '').localeCompare(a.record.createdAt || ''));
+    }
+    return groups;
+  };
 
   const scannedTotals = useMemo(() => {
     let supplySum = 0;
@@ -1917,7 +1982,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               거래처별 총 사입금액 ({supplierSummaries.rows.length}곳 · 가나다순)
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              거래처를 가나다순으로 정렬하여 부가세 포함 실지출 기준의 월 누적 및 전체 총 사입금액을 표시합니다.
+              거래처를 클릭하면 일자별 입고 내역(제품명·수량·금액)과 일자 합계를 펼쳐볼 수 있습니다. (부가세 포함 실지출 기준)
             </p>
           </div>
 
@@ -1956,35 +2021,233 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   </td>
                 </tr>
               ) : (
-                supplierSummaries.rows.map((row) => (
-                  <tr key={row.supplier} className="hover:bg-slate-50/70">
-                    <td className="py-2.5 px-4 font-medium text-slate-900">
-                      <span className={row.isUnspecified ? 'text-slate-400' : 'text-slate-900'}>
-                        {row.supplier}
-                      </span>
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono-num text-slate-600">
-                      {formatNumber(row.monthQty)}개
-                      {row.monthCount > 0 && (
-                        <span className="ml-1 text-[11px] text-slate-400">
-                          ({row.monthCount}건)
-                        </span>
+                supplierSummaries.rows.map((row) => {
+                  const isExpanded = expandedSuppliers.has(row.supplier);
+                  const activeScope: 'month' | 'all' = supplierSummaryMonth
+                    ? supplierDetailScope[row.supplier] ?? (row.monthCount > 0 ? 'month' : 'all')
+                    : 'all';
+                  const scopedItems =
+                    activeScope === 'month' ? row.monthPurchases : row.allPurchases;
+                  const dateGroups = isExpanded ? groupPurchasesByDate(scopedItems) : [];
+                  const scopedQty = activeScope === 'month' ? row.monthQty : row.totalQty;
+                  const scopedAmount = activeScope === 'month' ? row.monthAmount : row.totalAmount;
+
+                  return (
+                    <React.Fragment key={row.supplier}>
+                      <tr
+                        onClick={() => toggleSupplierExpand(row.supplier)}
+                        className={`cursor-pointer transition-colors ${
+                          isExpanded
+                            ? 'bg-blue-50/70 hover:bg-blue-50'
+                            : 'hover:bg-slate-50/80'
+                        }`}
+                      >
+                        <td className="py-2.5 px-4 font-medium text-slate-900">
+                          <button
+                            type="button"
+                            aria-expanded={isExpanded}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleSupplierExpand(row.supplier);
+                            }}
+                            className="inline-flex items-center gap-1.5 text-left cursor-pointer group"
+                          >
+                            {isExpanded ? (
+                              <ChevronDown className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-slate-700 shrink-0" />
+                            )}
+                            <span
+                              className={`${
+                                row.isUnspecified
+                                  ? 'text-slate-500'
+                                  : isExpanded
+                                  ? 'text-blue-700 font-semibold'
+                                  : 'text-slate-900 group-hover:text-blue-700'
+                              }`}
+                            >
+                              {row.supplier}
+                            </span>
+                          </button>
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono-num text-slate-600">
+                          {formatNumber(row.monthQty)}개
+                          {row.monthCount > 0 && (
+                            <span className="ml-1 text-[11px] text-slate-400">
+                              ({row.monthCount}건)
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono-num font-semibold text-blue-700">
+                          {formatKRW(row.monthAmount)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono-num text-slate-600">
+                          {formatNumber(row.totalQty)}개
+                          <span className="ml-1 text-[11px] text-slate-400">
+                            ({row.totalCount}건)
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono-num font-bold text-rose-700">
+                          {formatKRW(row.totalAmount)}
+                        </td>
+                      </tr>
+
+                      {isExpanded && (
+                        <tr className="bg-slate-50/70">
+                          <td colSpan={5} className="px-4 py-3.5">
+                            <div className="space-y-3">
+                              <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+                                <div className="flex flex-wrap items-center gap-2 text-xs">
+                                  <span className="font-semibold text-slate-800">
+                                    {row.supplier} · 일자별 입고 내역
+                                  </span>
+                                  <span className="text-slate-400">|</span>
+                                  <span className="text-slate-600 font-mono-num">
+                                    {dateGroups.length}일 · {scopedItems.length}건 ·{' '}
+                                    {formatNumber(scopedQty)}개 ·{' '}
+                                    <strong
+                                      className={
+                                        activeScope === 'month'
+                                          ? 'text-blue-700'
+                                          : 'text-rose-700'
+                                      }
+                                    >
+                                      {formatKRW(scopedAmount)}
+                                    </strong>
+                                  </span>
+                                </div>
+
+                                {supplierSummaryMonth && (
+                                  <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white p-0.5 text-[11px]">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setSupplierDetailScope((prev) => ({
+                                          ...prev,
+                                          [row.supplier]: 'month',
+                                        }))
+                                      }
+                                      className={`px-2.5 py-1 rounded-md font-medium cursor-pointer transition-colors ${
+                                        activeScope === 'month'
+                                          ? 'bg-blue-600 text-white'
+                                          : 'text-slate-600 hover:text-slate-900'
+                                      }`}
+                                    >
+                                      선택 월 ({supplierSummaryMonth})
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setSupplierDetailScope((prev) => ({
+                                          ...prev,
+                                          [row.supplier]: 'all',
+                                        }))
+                                      }
+                                      className={`px-2.5 py-1 rounded-md font-medium cursor-pointer transition-colors ${
+                                        activeScope === 'all'
+                                          ? 'bg-slate-800 text-white'
+                                          : 'text-slate-600 hover:text-slate-900'
+                                      }`}
+                                    >
+                                      전체 누적 ({row.totalCount}건)
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+
+                              {dateGroups.length === 0 ? (
+                                <div className="bg-white border border-slate-200 rounded-lg py-5 text-center text-xs text-slate-500">
+                                  선택한 월({supplierSummaryMonth})에 등록된 입고 내역이 없습니다.
+                                  {row.totalCount > 0 && ' 우측 상단 [전체 누적]으로 전체 이력을 확인할 수 있습니다.'}
+                                </div>
+                              ) : (
+                                <div className="space-y-3">
+                                  {dateGroups.map((group) => (
+                                    <div
+                                      key={group.date}
+                                      className="bg-white border border-slate-200 rounded-lg overflow-hidden"
+                                    >
+                                      <div className="px-4 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
+                                        <span className="font-mono-num font-semibold text-slate-800">
+                                          {group.date}
+                                        </span>
+                                        <span className="text-slate-500">
+                                          {group.items.length}건
+                                        </span>
+                                      </div>
+
+                                      <table className="w-full text-xs">
+                                        <thead className="bg-slate-50/60 border-b border-slate-200 text-slate-500">
+                                          <tr>
+                                            <th className="py-2 px-4 text-left font-medium">
+                                              제품명
+                                            </th>
+                                            <th className="py-2 px-3 text-right font-medium">
+                                              수량
+                                            </th>
+                                            <th className="py-2 px-4 text-right font-medium">
+                                              금액 (VAT포함 실지출)
+                                            </th>
+                                          </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-100">
+                                          {group.items.map(({ record, resolved }) => (
+                                            <tr key={record.id} className="hover:bg-slate-50/70">
+                                              <td className="py-2 px-4 font-medium text-slate-900">
+                                                <span>{record.productName}</span>
+                                                <span className="ml-2 text-[11px] font-normal text-slate-400">
+                                                  {record.source === 'invoice-scan'
+                                                    ? '명세서 스캔'
+                                                    : '직접 입력'}
+                                                  {record.memo ? ` · ${record.memo}` : ''}
+                                                </span>
+                                              </td>
+                                              <td className="py-2 px-3 text-right font-mono-num text-slate-700">
+                                                {formatNumber(resolved.quantity)}개
+                                              </td>
+                                              <td className="py-2 px-4 text-right font-mono-num">
+                                                <span className="font-semibold text-rose-700">
+                                                  {formatKRW(resolved.totalAmount)}
+                                                </span>
+                                                <span className="block text-[10px] text-slate-400">
+                                                  (공급가 {formatKRW(resolved.supplyAmount)} + VAT{' '}
+                                                  {formatKRW(resolved.vatAmount)})
+                                                </span>
+                                              </td>
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                        <tfoot className="bg-slate-50 border-t border-slate-200 text-xs font-semibold">
+                                          <tr>
+                                            <td className="py-2.5 px-4 text-slate-700">
+                                              {group.date} 일자 합계
+                                            </td>
+                                            <td className="py-2.5 px-3 text-right font-mono-num text-slate-700">
+                                              {formatNumber(group.totalQty)}개
+                                            </td>
+                                            <td className="py-2.5 px-4 text-right font-mono-num">
+                                              <span className="font-bold text-rose-700">
+                                                {formatKRW(group.totalAmount)}
+                                              </span>
+                                              <span className="block text-[10px] font-normal text-slate-500">
+                                                (공급가 {formatKRW(group.totalSupply)} + VAT{' '}
+                                                {formatKRW(group.totalVat)})
+                                              </span>
+                                            </td>
+                                          </tr>
+                                        </tfoot>
+                                      </table>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
                       )}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono-num font-semibold text-blue-700">
-                      {formatKRW(row.monthAmount)}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono-num text-slate-600">
-                      {formatNumber(row.totalQty)}개
-                      <span className="ml-1 text-[11px] text-slate-400">
-                        ({row.totalCount}건)
-                      </span>
-                    </td>
-                    <td className="py-2.5 px-4 text-right font-mono-num font-bold text-rose-700">
-                      {formatKRW(row.totalAmount)}
-                    </td>
-                  </tr>
-                ))
+                    </React.Fragment>
+                  );
+                })
               )}
             </tbody>
             {supplierSummaries.rows.length > 0 && (
