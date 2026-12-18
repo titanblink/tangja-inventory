@@ -31,6 +31,7 @@ import {
   isAuditAdjustmentLog,
   isBaselineTargetMachineType,
   lookupProductUnitPrice,
+  normalizeProductName,
   resolveSlotHistoryForDate,
 } from '../utils/calculations';
 import { ImeTextInput } from './ImeTextInput';
@@ -170,36 +171,69 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
   const getSlotScopeKey = (machineId: number, slotIndex: number) =>
     `${storeScopeKey}::${dateStr}::${machineId}::${slotIndex}`;
 
-  const dayLogsBySlot = useMemo(() => {
+  const dayLogsBySlotProduct = useMemo(() => {
     const map = new Map<
       string,
       { initialQty: number; supplyQty: number; dispenseQty: number }
     >();
+    const activeKeysBySlot = new Map<string, Set<string>>();
+
     for (const log of supplyLogs) {
-      const slotKey = `${log.machineId}::${log.slotIndex}`;
+      const slotPrefix = `${log.machineId}::${log.slotIndex}`;
       if (log.type === 'recall' || log.type === 'return') {
-        map.set(slotKey, { initialQty: 0, supplyQty: 0, dispenseQty: 0 });
+        const existingKeys = activeKeysBySlot.get(slotPrefix);
+        if (existingKeys) {
+          for (const fullKey of existingKeys) {
+            map.delete(fullKey);
+          }
+          existingKeys.clear();
+        }
         continue;
       }
       if (isAuditAdjustmentLog(log)) {
         continue;
       }
-      const prev = map.get(slotKey) ?? {
+      const prodKey = normalizeProductName(log.productName || '').toLowerCase();
+      const fullKey = `${slotPrefix}::${prodKey}`;
+      let keySet = activeKeysBySlot.get(slotPrefix);
+      if (!keySet) {
+        keySet = new Set<string>();
+        activeKeysBySlot.set(slotPrefix, keySet);
+      }
+      keySet.add(fullKey);
+
+      const prev = map.get(fullKey) ?? {
         initialQty: 0,
         supplyQty: 0,
         dispenseQty: 0,
       };
       const qty = Math.max(0, Math.round(Number(log.quantity) || 0));
       if (log.type === 'initial') {
-        map.set(slotKey, { ...prev, initialQty: prev.initialQty + qty });
+        map.set(fullKey, { ...prev, initialQty: prev.initialQty + qty });
       } else if (log.type === 'dispense') {
-        map.set(slotKey, { ...prev, dispenseQty: prev.dispenseQty + qty });
+        map.set(fullKey, { ...prev, dispenseQty: prev.dispenseQty + qty });
       } else if (!log.type || log.type === 'supply') {
-        map.set(slotKey, { ...prev, supplyQty: prev.supplyQty + qty });
+        map.set(fullKey, { ...prev, supplyQty: prev.supplyQty + qty });
       }
     }
     return map;
   }, [supplyLogs]);
+
+  const getSlotDayLogs = (
+    machineId: number,
+    slotIndex: number,
+    productName: string
+  ): { initialQty: number; supplyQty: number; dispenseQty: number } => {
+    const cleanKey = normalizeProductName(productName).toLowerCase();
+    const placeholderKey = `${machineId}번(${slotIndex}칸) 제품`.toLowerCase();
+    const primary = cleanKey
+      ? dayLogsBySlotProduct.get(`${machineId}::${slotIndex}::${cleanKey}`)
+      : undefined;
+    const placeholder = dayLogsBySlotProduct.get(
+      `${machineId}::${slotIndex}::${placeholderKey}`
+    );
+    return primary ?? placeholder ?? { initialQty: 0, supplyQty: 0, dispenseQty: 0 };
+  };
 
   const slotDraftsRef = useRef<Record<string, SlotDraft>>({});
   const parDraftsRef = useRef<Record<string, string>>({});
@@ -209,7 +243,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     dateStr,
     storeScopeKey,
     state,
-    dayLogsBySlot,
+    dayLogsBySlotProduct,
     onSyncSlotDailyEntry,
     onUpdateSlotParLevel,
   });
@@ -217,7 +251,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     dateStr,
     storeScopeKey,
     state,
-    dayLogsBySlot,
+    dayLogsBySlotProduct,
     onSyncSlotDailyEntry,
     onUpdateSlotParLevel,
   };
@@ -572,19 +606,9 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     const cleanName = productNameVal.trim();
     const slotPar = dateHistory.hasHistoryEntry ? dateHistory.parLevel : 0;
 
-    const directStock = cleanName ? getSlotUnifiedStock(machineId, slot, cleanName) : 0;
-    const slotStock =
-      directStock > 0
-        ? directStock
-        : draft.productName !== undefined && cleanName !== '' && dateHistory.productName
-          ? getSlotUnifiedStock(machineId, slot, dateHistory.productName)
-          : 0;
+    const slotStock = cleanName ? getSlotUnifiedStock(machineId, slot, cleanName) : 0;
 
-    const saved = dayLogsBySlot.get(`${machineId}::${slot.slotIndex}`) ?? {
-      initialQty: 0,
-      supplyQty: 0,
-      dispenseQty: 0,
-    };
+    const saved = getSlotDayLogs(machineId, slot.slotIndex, cleanName);
     const autoPrice = cleanName ? lookupProductUnitPrice(cleanName, state) : null;
     const unitPriceStr =
       draft.unitPrice !== undefined
@@ -715,7 +739,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     selectedMachine,
     slotDrafts,
     slotErrors,
-    dayLogsBySlot,
+    dayLogsBySlotProduct,
     branchSlotStockMap,
     inventoryProducts,
     state,
