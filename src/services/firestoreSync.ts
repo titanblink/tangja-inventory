@@ -113,11 +113,13 @@ function sanitizeDailyLedgerPayload(uid: string, record: DailyRecord) {
     type:
       log.type === 'return'
         ? 'return'
-        : log.type === 'initial'
-          ? 'initial'
-          : log.type === 'dispense'
-            ? 'dispense'
-            : 'supply',
+        : log.type === 'recall'
+          ? 'recall'
+          : log.type === 'initial'
+            ? 'initial'
+            : log.type === 'dispense'
+              ? 'dispense'
+              : 'supply',
     memo: (log.memo || '').trim().slice(0, 200),
   }));
 

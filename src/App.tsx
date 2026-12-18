@@ -685,6 +685,7 @@ export default function App() {
         deletedType = targetLog.type;
 
         const isReturnLog = targetLog.type === 'return';
+        const isRecallLog = targetLog.type === 'recall';
         const isDispenseLog = targetLog.type === 'dispense';
         const nextMachines = branch.machines.map((m) => {
           if (m.id !== targetLog.machineId) return m;
@@ -721,6 +722,14 @@ export default function App() {
                   pickedHistory: nextHistory,
                 };
               }
+              if (isRecallLog) {
+                return {
+                  ...s,
+                  productName: s.productName.trim() ? s.productName : targetLog.productName,
+                  unitPrice: s.unitPrice > 0 ? s.unitPrice : targetLog.unitPrice,
+                  quantity: Math.max(0, (s.quantity || 0) + targetLog.quantity),
+                };
+              }
               return {
                 ...s,
                 quantity: Math.max(
@@ -755,9 +764,11 @@ export default function App() {
     }
 
     showToast(
-      deletedType === 'dispense'
-        ? '배출 내역을 삭제하고 기계 수량을 복원했습니다.'
-        : '내역을 삭제하고 재고를 되돌렸습니다.'
+      deletedType === 'recall'
+        ? '회수 내역을 삭제하고 창고·기계 재고를 되돌렸습니다.'
+        : deletedType === 'dispense'
+          ? '배출 내역을 삭제하고 기계 수량을 복원했습니다.'
+          : '내역을 삭제하고 재고를 되돌렸습니다.'
     );
   };
 
@@ -782,7 +793,7 @@ export default function App() {
         const slotDeltaMap = new Map<string, number>();
         const dispenseRevertMap = new Map<string, number>();
         for (const log of logs) {
-          const isReturnLog = log.type === 'return';
+          const isReturnLog = log.type === 'return' || log.type === 'recall';
           const isDispenseLog = log.type === 'dispense';
           const key = `${log.machineId}::${log.slotIndex}::${normalizeProductName(log.productName).toLowerCase()}`;
           const delta = isReturnLog || isDispenseLog ? log.quantity : -log.quantity;
@@ -959,6 +970,28 @@ export default function App() {
       const isMatchingSlot = (l: SupplyLogItem) =>
         l.machineId === payload.machineId && l.slotIndex === payload.slotIndex;
 
+      let lastCycleResetIdx = -1;
+      for (let i = logs.length - 1; i >= 0; i--) {
+        if (isMatchingSlot(logs[i]) && (logs[i].type === 'recall' || logs[i].type === 'return')) {
+          lastCycleResetIdx = i;
+          break;
+        }
+      }
+
+      const oldSlotName = normalizeProductName(slot.productName);
+      const nextCleanName = normalizeProductName(payload.productName);
+      const resolvedName = nextCleanName || oldSlotName;
+      const resolvedNameKey = resolvedName.toLowerCase();
+
+      const isActiveCycleLog = (l: SupplyLogItem, idx: number) => {
+        if (!isMatchingSlot(l) || idx <= lastCycleResetIdx) return false;
+        if (l.type === 'recall' || l.type === 'return') return false;
+        if (!oldSlotName && (slot.quantity || 0) === 0 && resolvedNameKey) {
+          return normalizeProductName(l.productName).toLowerCase() === resolvedNameKey;
+        }
+        return true;
+      };
+
       let prevInitialQty = 0;
       let prevSupplyQty = 0;
       let prevDispenseQty = 0;
@@ -966,8 +999,8 @@ export default function App() {
       let existingSupplyId: string | undefined;
       let existingDispenseId: string | undefined;
 
-      for (const l of logs) {
-        if (!isMatchingSlot(l)) continue;
+      logs.forEach((l, idx) => {
+        if (!isActiveCycleLog(l, idx)) return;
         const qty = Math.max(0, Math.round(Number(l.quantity) || 0));
         if (l.type === 'initial') {
           prevInitialQty += qty;
@@ -979,7 +1012,7 @@ export default function App() {
           prevSupplyQty += qty;
           if (!existingSupplyId) existingSupplyId = l.id;
         }
-      }
+      });
 
       const targetInitial =
         payload.initialQty !== undefined
@@ -998,9 +1031,6 @@ export default function App() {
       const deltaSupply = targetSupply - prevSupplyQty;
       const deltaDispense = targetDispense - prevDispenseQty;
 
-      const oldSlotName = normalizeProductName(slot.productName);
-      const nextCleanName = normalizeProductName(payload.productName);
-      const resolvedName = nextCleanName || oldSlotName;
       const autoPrice = resolvedName ? lookupProductUnitPrice(resolvedName, prev) : null;
       const resolvedUnitPrice =
         payload.unitPrice > 0
@@ -1057,9 +1087,7 @@ export default function App() {
       const logProductName =
         resolvedName || `${payload.machineId}번(${payload.slotIndex}칸) 제품`;
       const ts = Date.now();
-      const keptLogs = logs.filter(
-        (l) => !isMatchingSlot(l) || l.type === 'return'
-      );
+      const keptLogs = logs.filter((l, idx) => !isActiveCycleLog(l, idx));
       const rebuiltSlotLogs: SupplyLogItem[] = [];
 
       if (targetInitial > 0) {
@@ -1180,6 +1208,101 @@ export default function App() {
     }
 
     return { ok: true };
+  };
+
+  const handleRecallSlotToWarehouse = (
+    dateStr: string,
+    machineId: number,
+    slotIndex: number,
+    recallQty: number
+  ) => {
+    const storeId = activeStoreIdRef.current;
+    const cleanRecallQty = Math.max(0, Math.round(Number(recallQty) || 0));
+    let updatedMachine: MachineConfig | null = null;
+    let updatedRecord: DailyRecord | null = null;
+    let toastText = '';
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        const machine = branch.machines.find((m) => m.id === machineId);
+        const slot = machine?.slots.find((s) => s.slotIndex === slotIndex);
+        if (!machine || !slot) return branch;
+
+        const oldName = normalizeProductName(slot.productName);
+        const oldUnitPrice = Math.max(
+          0,
+          Math.round(
+            Number(slot.unitPrice) || (oldName ? lookupProductUnitPrice(oldName, prev) || 0 : 0)
+          )
+        );
+        const logProductName = oldName || `${machineId}번(${slotIndex}칸) 기존 제품`;
+
+        const nextMachines = branch.machines.map((m) => {
+          if (m.id !== machineId) return m;
+          updatedMachine = {
+            ...m,
+            slots: m.slots.map((s) =>
+              s.slotIndex === slotIndex
+                ? {
+                    ...s,
+                    productName: '',
+                    quantity: 0,
+                    unitPrice: 0,
+                    salePrice: 0,
+                  }
+                : s
+            ),
+          };
+          return updatedMachine;
+        });
+
+        let nextDailyRecords = branch.dailyRecords;
+        if (cleanRecallQty > 0) {
+          const existingRecord = branch.dailyRecords[dateStr] ?? {
+            date: dateStr,
+            machineRevenues: {},
+            supplyLogs: [],
+          };
+          const recallLog: SupplyLogItem = {
+            id: `rec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            machineId,
+            slotIndex,
+            productName: logProductName,
+            quantity: cleanRecallQty,
+            unitPrice: oldUnitPrice,
+            totalAmount: cleanRecallQty * oldUnitPrice,
+            type: 'recall',
+            memo: '새제품 교체 창고 회수',
+          };
+          updatedRecord = {
+            ...existingRecord,
+            supplyLogs: [...existingRecord.supplyLogs, recallLog],
+          };
+          nextDailyRecords = {
+            ...branch.dailyRecords,
+            [dateStr]: updatedRecord,
+          };
+          toastText = `${machineId}번(${slotIndex}칸) ${logProductName} ${cleanRecallQty}개를 공용 창고로 회수하고 칸을 비웠습니다.`;
+        } else {
+          toastText = `${machineId}번(${slotIndex}칸)을 새 제품 입력 상태로 비웠습니다.`;
+        }
+
+        return {
+          ...branch,
+          machines: nextMachines,
+          dailyRecords: nextDailyRecords,
+        };
+      })
+    );
+
+    if (user) {
+      if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+      if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
+    }
+
+    if (toastText) {
+      showToast(toastText);
+    }
   };
 
   const handleAdjustMachineCount = (delta: number) => {
@@ -1452,7 +1575,7 @@ export default function App() {
             for (const log of rec.supplyLogs) {
               if (log.type === 'dispense') continue;
               if (normalizeProductName(log.productName).toLowerCase() === origKey) {
-                const sign = log.type === 'return' ? -1 : 1;
+                const sign = log.type === 'return' || log.type === 'recall' ? -1 : 1;
                 totalSuppliedQty += sign * (Number(log.quantity) || 0);
               }
             }
@@ -2482,6 +2605,7 @@ export default function App() {
             onChangeMachineType={handleChangeMachineType}
             onUpdateSlotParLevel={handleUpdateSlotParLevel}
             onSyncSlotDailyEntry={handleSyncSlotDailyEntry}
+            onRecallSlotToWarehouse={handleRecallSlotToWarehouse}
             onDeleteSupplyLog={handleDeleteSupplyLog}
             onResetDayAmounts={handleResetDailyRevenueAndSupply}
             onUpdateDailyNote={handleUpdateDailyNote}

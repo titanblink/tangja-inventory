@@ -459,7 +459,7 @@ export function computeDaySummary(date: string, state: AppState): DaySummary {
       revenue += Number(val) || 0;
     }
     for (const log of record.supplyLogs) {
-      if (log.type === 'dispense') continue;
+      if (log.type === 'dispense' || log.type === 'recall') continue;
       if (log.type === 'initial') {
         initialAmount += Number(log.totalAmount) || 0;
         initialCount += Number(log.quantity) || 0;
@@ -560,7 +560,7 @@ export function computeAllTimeCashflow(state: AppState) {
       totalRevenue += Number(val) || 0;
     }
     for (const log of rec.supplyLogs || []) {
-      if (log.type === 'dispense') continue;
+      if (log.type === 'dispense' || log.type === 'recall') continue;
       if (log.type === 'initial') {
         totalInitialAmount += Number(log.totalAmount) || 0;
       } else {
@@ -660,7 +660,7 @@ export function computeInventorySummaries(state: AppState): {
       for (const log of rec.supplyLogs || []) {
         if (!log.productName.trim() || log.type === 'dispense') continue;
         const acc = ensure(log.productName);
-        const sign = log.type === 'return' ? -1 : 1;
+        const sign = log.type === 'return' || log.type === 'recall' ? -1 : 1;
         acc.totalSuppliedQty += sign * (Number(log.quantity) || 0);
         if (acc.latestUnitPrice === 0 && log.unitPrice > 0) {
           acc.latestUnitPrice = log.unitPrice;
@@ -763,7 +763,12 @@ export function computeMachineAnalytics(
     for (const rec of monthRecords) {
       monthRevenue += Number(rec.machineRevenues[machine.id]) || 0;
       for (const log of rec.supplyLogs) {
-        if (log.machineId === machine.id && log.type !== 'initial' && log.type !== 'dispense') {
+        if (
+          log.machineId === machine.id &&
+          log.type !== 'initial' &&
+          log.type !== 'dispense' &&
+          log.type !== 'recall'
+        ) {
           const sign = log.type === 'return' ? -1 : 1;
           monthSupplyAmount += sign * (Number(log.totalAmount) || 0);
           monthSupplyQty += sign * (Number(log.quantity) || 0);
@@ -820,7 +825,12 @@ export function computeMachineProfitability(
       let dayCost = 0;
       let dayQty = 0;
       for (const log of rec.supplyLogs) {
-        if (log.machineId === machine.id && log.type !== 'initial' && log.type !== 'dispense') {
+        if (
+          log.machineId === machine.id &&
+          log.type !== 'initial' &&
+          log.type !== 'dispense' &&
+          log.type !== 'recall'
+        ) {
           const sign = log.type === 'return' ? -1 : 1;
           dayCost += sign * (Number(log.totalAmount) || 0);
           dayQty += sign * (Number(log.quantity) || 0);

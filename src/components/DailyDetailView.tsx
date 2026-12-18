@@ -7,6 +7,7 @@ import {
   ArrowUpRight,
   RotateCcw,
   AlertTriangle,
+  PackagePlus,
 } from 'lucide-react';
 import type {
   AppState,
@@ -60,6 +61,12 @@ interface DailyDetailViewProps {
   onChangeMachineType: (machineId: number, newType: MachineType) => void;
   onUpdateSlotParLevel: (machineId: number, slotIndex: number, nextParLevel: number) => void;
   onSyncSlotDailyEntry: (dateStr: string, payload: SlotDailyAutoSyncPayload) => AutoSyncResult;
+  onRecallSlotToWarehouse: (
+    dateStr: string,
+    machineId: number,
+    slotIndex: number,
+    recallQty: number
+  ) => void;
   onDeleteSupplyLog: (dateStr: string, logId: string) => void;
   onResetDayAmounts: (dateStr: string) => void;
   onUpdateDailyNote: (dateStr: string, note: string) => void;
@@ -75,6 +82,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
   onChangeMachineType,
   onUpdateSlotParLevel,
   onSyncSlotDailyEntry,
+  onRecallSlotToWarehouse,
   onDeleteSupplyLog,
   onResetDayAmounts,
   onUpdateDailyNote,
@@ -82,6 +90,15 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
 }) => {
   const [showInactive, setShowInactive] = useState(false);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [recallModal, setRecallModal] = useState<{
+    machineId: number;
+    machineLabel: string;
+    slotIndex: number;
+    productName: string;
+    currentSlotQty: number;
+    currentWarehouseQty: number;
+  } | null>(null);
+  const [recallQtyInput, setRecallQtyInput] = useState<string>('0');
   const [parDrafts, setParDrafts] = useState<Record<string, string>>({});
   const [slotDrafts, setSlotDrafts] = useState<Record<string, SlotDraft>>({});
   const [slotErrors, setSlotErrors] = useState<Record<string, string>>({});
@@ -126,6 +143,10 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     >();
     for (const log of supplyLogs) {
       const slotKey = `${log.machineId}::${log.slotIndex}`;
+      if (log.type === 'recall' || log.type === 'return') {
+        map.set(slotKey, { initialQty: 0, supplyQty: 0, dispenseQty: 0 });
+        continue;
+      }
       const prev = map.get(slotKey) ?? {
         initialQty: 0,
         supplyQty: 0,
@@ -179,6 +200,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     setSlotErrors({});
     setParDrafts({});
     setActualCountInputs({});
+    setRecallModal(null);
   };
 
   useEffect(() => {
@@ -465,11 +487,14 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
   const resolveSlotValues = (machineId: number, slot: MachineSlot) => {
     const scopeKey = getSlotScopeKey(machineId, slot.slotIndex);
     const draft = slotDrafts[scopeKey] ?? {};
-    const saved = dayLogsBySlot.get(`${machineId}::${slot.slotIndex}`) ?? {
-      initialQty: 0,
-      supplyQty: 0,
-      dispenseQty: 0,
-    };
+    const isEmptiedSlot = !slot.productName.trim() && (slot.quantity || 0) === 0;
+    const saved = isEmptiedSlot
+      ? { initialQty: 0, supplyQty: 0, dispenseQty: 0 }
+      : (dayLogsBySlot.get(`${machineId}::${slot.slotIndex}`) ?? {
+          initialQty: 0,
+          supplyQty: 0,
+          dispenseQty: 0,
+        });
     const productNameVal =
       draft.productName !== undefined ? draft.productName : (slot.productName ?? '');
     const cleanName = productNameVal.trim();
@@ -639,6 +664,29 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     });
   };
 
+  const openRecallModal = (
+    machineId: number,
+    machineLabel: string,
+    slot: MachineSlot
+  ) => {
+    const existingName = slot.productName.trim();
+    const existingQty = Math.max(0, Math.round(Number(slot.quantity) || 0));
+    const matchedInv = existingName
+      ? inventoryProducts.find(
+          (p) => p.productName.toLowerCase() === existingName.toLowerCase()
+        )
+      : undefined;
+    setRecallQtyInput(String(existingQty));
+    setRecallModal({
+      machineId,
+      machineLabel,
+      slotIndex: slot.slotIndex,
+      productName: existingName || `${machineId}번(${slot.slotIndex}칸) 기존 제품`,
+      currentSlotQty: existingQty,
+      currentWarehouseQty: matchedInv?.warehouseQty ?? 0,
+    });
+  };
+
   const supplyByMachine = useMemo(() => {
     const map = new Map<
       number,
@@ -650,7 +698,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       }
     >();
     for (const log of supplyLogs) {
-      if (log.type === 'dispense') continue;
+      if (log.type === 'dispense' || log.type === 'recall') continue;
       const prev = map.get(log.machineId) ?? {
         replenishQty: 0,
         replenishAmount: 0,
@@ -1156,10 +1204,33 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                         >
                           {/* Tier 1: Slot Header + Unified [세팅 n개] Pill + Simplified 잔여/보관 + Product Name */}
                           <div className="space-y-1.5">
-                            <div className="flex items-center justify-between gap-1.5">
-                              <span className="text-xs font-bold text-slate-900 whitespace-nowrap">
-                                {slot.slotIndex}번 칸
-                              </span>
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="text-xs font-bold text-slate-900 whitespace-nowrap">
+                                  {slot.slotIndex}번 칸
+                                </span>
+                                {!isSettlementTab && (
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      !slot.productName.trim() &&
+                                      !productNameVal.trim() &&
+                                      slotStock <= 0
+                                    }
+                                    onClick={() =>
+                                      openRecallModal(
+                                        selectedMachine.id,
+                                        formatMachineLabel(selectedMachine),
+                                        slot
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                                  >
+                                    <PackagePlus className="w-3 h-3" />
+                                    <span>새제품 공급</span>
+                                  </button>
+                                )}
+                              </div>
                               <label className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-white border border-slate-200 text-[11px] font-mono-num cursor-pointer shrink-0">
                                 <span className="text-slate-500 font-sans">세팅</span>
                                 <input
@@ -1521,9 +1592,32 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                       {/* Single / Rotating / Locker Single-Slot Auto-Sync Form */}
                       <div>
                         <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
-                          <label className="block text-xs font-medium text-slate-700">
-                            제품명
-                          </label>
+                          <div className="flex items-center gap-2">
+                            <label className="block text-xs font-medium text-slate-700">
+                              제품명
+                            </label>
+                            {!isSettlementTab && (
+                              <button
+                                type="button"
+                                disabled={
+                                  !selectedSlot.productName.trim() &&
+                                  !productNameVal.trim() &&
+                                  slotStock <= 0
+                                }
+                                onClick={() =>
+                                  openRecallModal(
+                                    selectedMachine.id,
+                                    formatMachineLabel(selectedMachine),
+                                    selectedSlot
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-md transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                              >
+                                <PackagePlus className="w-3.5 h-3.5" />
+                                <span>새제품 공급</span>
+                              </button>
+                            )}
+                          </div>
                           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 tabular-nums">
                             {isBaselineMachine && (
                               <label className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-50 border border-slate-200 text-[11px] font-mono-num cursor-pointer">
@@ -1945,6 +2039,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                   <tbody className="divide-y divide-slate-100">
                     {supplyLogs.map((log) => {
                       const isReturn = log.type === 'return';
+                      const isRecall = log.type === 'recall';
                       const isInitial = log.type === 'initial';
                       const isDispense = log.type === 'dispense';
                       return (
@@ -1954,7 +2049,11 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                               <span>
                                 #{log.machineId} · {log.slotIndex}칸
                               </span>
-                              {isReturn ? (
+                              {isRecall ? (
+                                <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-teal-50 text-teal-700 border border-teal-200">
+                                  [회수]
+                                </span>
+                              ) : isReturn ? (
                                 <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
                                   [반납]
                                 </span>
@@ -1983,20 +2082,24 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                           </td>
                           <td
                             className={`py-2.5 px-3 text-right font-mono-num font-semibold whitespace-nowrap ${
-                              isReturn
-                                ? 'text-emerald-700'
-                                : isDispense
-                                  ? 'text-rose-700'
-                                  : isInitial
-                                    ? 'text-blue-700'
-                                    : 'text-amber-700'
+                              isRecall
+                                ? 'text-teal-700'
+                                : isReturn
+                                  ? 'text-emerald-700'
+                                  : isDispense
+                                    ? 'text-rose-700'
+                                    : isInitial
+                                      ? 'text-blue-700'
+                                      : 'text-amber-700'
                             }`}
                           >
-                            {isReturn
-                              ? `+${formatNumber(log.quantity)}개(보관)`
-                              : isDispense
-                                ? `-${formatNumber(log.quantity)}개`
-                                : `+${formatNumber(log.quantity)}개`}
+                            {isRecall
+                              ? `창고 복귀 +${formatNumber(log.quantity)}개`
+                              : isReturn
+                                ? `+${formatNumber(log.quantity)}개(보관)`
+                                : isDispense
+                                  ? `-${formatNumber(log.quantity)}개`
+                                  : `+${formatNumber(log.quantity)}개`}
                           </td>
                           <td className="py-2.5 px-3 text-right">
                             <button
@@ -2141,6 +2244,107 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
           </div>
         </div>
       )}
+      {/* New Product Replacement / Warehouse Recall Modal */}
+      {recallModal && (() => {
+        const parsedRecallQty = Math.max(0, Math.round(Number(recallQtyInput) || 0));
+        const nextWarehouseQty = recallModal.currentWarehouseQty + parsedRecallQty;
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="recall-slot-modal-title"
+          >
+            <div className="bg-white border border-slate-200 rounded-xl shadow-xl max-w-md w-full p-5 space-y-4">
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-lg bg-teal-50 border border-teal-200 flex items-center justify-center shrink-0">
+                  <PackagePlus className="w-4 h-4 text-teal-700" />
+                </div>
+                <div className="space-y-1">
+                  <h3 id="recall-slot-modal-title" className="text-sm font-bold text-slate-900">
+                    새제품 공급 (기존 제품 창고 회수)
+                  </h3>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    현재 기계에 남은{' '}
+                    <strong className="text-slate-900">
+                      [{recallModal.productName}] {formatNumber(recallModal.currentSlotQty)}개
+                    </strong>
+                    를 공용 창고 재고로 회수하고,{' '}
+                    <span className="font-semibold text-slate-800">
+                      {recallModal.machineLabel} · {recallModal.slotIndex}번 칸
+                    </span>
+                    을 새 제품 입력 상태로 비울까요?
+                  </p>
+                </div>
+              </div>
+
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-2.5 text-xs">
+                <div className="flex items-center justify-between gap-3">
+                  <label
+                    htmlFor="recall-qty-input"
+                    className="font-semibold text-slate-800 shrink-0"
+                  >
+                    창고로 회수할 수량
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      id="recall-qty-input"
+                      type="number"
+                      min={0}
+                      value={recallQtyInput}
+                      onFocus={(e) => e.target.select()}
+                      onChange={(e) => setRecallQtyInput(e.target.value)}
+                      className="w-24 px-2.5 py-1.5 text-right text-sm font-bold font-mono-num text-teal-800 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-600"
+                    />
+                    <span className="text-slate-600 font-medium">개</span>
+                  </div>
+                </div>
+
+                <div className="pt-2 border-t border-slate-200/80 flex items-center justify-between text-[11px] font-mono-num text-slate-500">
+                  <span className="font-sans">공용 창고 보관 재고 변동</span>
+                  <span>
+                    {formatNumber(recallModal.currentWarehouseQty)}개 →{' '}
+                    <strong className="text-teal-700">
+                      {formatNumber(nextWarehouseQty)}개 (+{formatNumber(parsedRecallQty)})
+                    </strong>
+                  </span>
+                </div>
+
+                <p className="text-[11px] text-slate-500">
+                  단순 재고 이동으로 처리되어 기존 일 수익금(원가)에는 영향을 주지 않습니다.
+                </p>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setRecallModal(null)}
+                  className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+                >
+                  취소
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const qty = Math.max(0, Math.round(Number(recallQtyInput) || 0));
+                    clearSlotTimersAndDraft(recallModal.machineId, recallModal.slotIndex);
+                    onRecallSlotToWarehouse(
+                      dateStr,
+                      recallModal.machineId,
+                      recallModal.slotIndex,
+                      qty
+                    );
+                    setRecallModal(null);
+                  }}
+                  className="px-3.5 py-2 text-xs font-semibold text-white bg-teal-600 hover:bg-teal-700 rounded-lg transition-colors cursor-pointer"
+                >
+                  확인
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

@@ -46,7 +46,7 @@ export interface SupplyLogItem {
   quantity: number;
   unitPrice: number;
   totalAmount: number;
-  type?: 'initial' | 'supply' | 'return' | 'dispense'; // 'initial' (초기 세팅) | 'supply' (추가 보충) | 'return' (반납/회수) | 'dispense' (배출/판매)
+  type?: 'initial' | 'supply' | 'return' | 'recall' | 'dispense'; // 'initial' (초기 세팅) | 'supply' (추가 보충) | 'return' (반납/회수) | 'recall' (창고 회수 - 원가 무관) | 'dispense' (배출/판매)
   memo?: string;
 }
 

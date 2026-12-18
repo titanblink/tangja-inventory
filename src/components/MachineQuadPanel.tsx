@@ -963,6 +963,7 @@ export const MachineQuadPanel: React.FC<MachineQuadPanelProps> = ({
             <div className="max-h-40 overflow-y-auto clean-scroll divide-y divide-slate-800/80 text-xs">
               {todayMachineLogs.map((log) => {
                 const isReturn = log.type === 'return';
+                const isRecall = log.type === 'recall';
                 const isInitial = log.type === 'initial';
                 const isDispense = log.type === 'dispense';
                 return (
@@ -977,7 +978,7 @@ export const MachineQuadPanel: React.FC<MachineQuadPanelProps> = ({
                         </span>
                         <span
                           className={`px-1.5 py-0.5 text-[10px] font-semibold rounded ${
-                            isReturn
+                            isReturn || isRecall
                               ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/60'
                               : isInitial
                                 ? 'bg-blue-950 text-blue-300 border border-blue-700/60'
@@ -988,11 +989,13 @@ export const MachineQuadPanel: React.FC<MachineQuadPanelProps> = ({
                         >
                           {isReturn
                             ? '반납·회수'
-                            : isInitial
-                              ? '[초기]'
-                              : isDispense
-                                ? '[배출]'
-                                : '[보충]'}
+                            : isRecall
+                              ? '[회수]'
+                              : isInitial
+                                ? '[초기]'
+                                : isDispense
+                                  ? '[배출]'
+                                  : '[보충]'}
                         </span>
                         <span className="font-medium text-slate-100 truncate">
                           {log.productName}
@@ -1006,7 +1009,7 @@ export const MachineQuadPanel: React.FC<MachineQuadPanelProps> = ({
                     <div className="flex items-center gap-2 shrink-0 font-mono-num">
                       <span
                         className={
-                          isReturn
+                          isReturn || isRecall
                             ? 'text-emerald-300'
                             : isDispense
                               ? 'text-rose-300'
@@ -1017,16 +1020,20 @@ export const MachineQuadPanel: React.FC<MachineQuadPanelProps> = ({
                       >
                         {isReturn
                           ? `+${formatNumber(log.quantity)}개(보관)`
-                          : isDispense
-                            ? `-${formatNumber(log.quantity)}개`
-                            : `+${formatNumber(log.quantity)}개`}
+                          : isRecall
+                            ? `창고 복귀 +${formatNumber(log.quantity)}개`
+                            : isDispense
+                              ? `-${formatNumber(log.quantity)}개`
+                              : `+${formatNumber(log.quantity)}개`}
                       </span>
                       <span className="text-slate-400">
                         {isReturn
                           ? `-${formatKRW(log.totalAmount)}`
-                          : isDispense
-                            ? '출고'
-                            : formatKRW(log.totalAmount)}
+                          : isRecall
+                            ? '원가 무관'
+                            : isDispense
+                              ? '출고'
+                              : formatKRW(log.totalAmount)}
                       </span>
                       <button
                         type="button"
