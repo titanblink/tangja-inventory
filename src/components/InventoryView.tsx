@@ -12,6 +12,7 @@ import {
   Pencil,
   ChevronDown,
   ChevronRight,
+  RefreshCw,
 } from 'lucide-react';
 import type {
   AppState,
@@ -42,6 +43,7 @@ interface InventoryViewProps {
   onDeletePurchase: (purchaseId: string) => void;
   onEditInventoryProducts: (edits: InventoryProductEdit[]) => void;
   onDeleteInventoryProducts: (productNames: string[]) => void;
+  onRecalculateInventoryFromLogs: () => void;
 }
 
 interface ProductEditDraft {
@@ -64,6 +66,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   onDeletePurchase,
   onEditInventoryProducts,
   onDeleteInventoryProducts,
+  onRecalculateInventoryFromLogs,
 }) => {
   const [inputMode, setInputMode] = useState<'manual' | 'scan'>(initialInputMode);
 
@@ -121,7 +124,10 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [editDrafts, setEditDrafts] = useState<ProductEditDraft[]>([]);
 
   const knownProducts = useMemo(() => getKnownProductNames(state), [state]);
-  const { products, totals } = useMemo(() => computeInventorySummaries(state), [state]);
+  const { products, stores, totals } = useMemo(
+    () => computeInventorySummaries(state),
+    [state]
+  );
 
   const manualQtyNum = Math.max(0, Math.round(Number(quantity) || 0));
   const manualPriceNum = Math.max(0, Math.round(Number(unitPrice) || 0));
@@ -635,6 +641,46 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     });
   }, [products, stockSearch, stockFilter]);
 
+  const filteredProductTotals = useMemo(() => {
+    const byStore: Record<string, number> = {};
+    const amountByStore: Record<string, number> = {};
+    for (const st of stores) {
+      byStore[st.id] = 0;
+      amountByStore[st.id] = 0;
+    }
+    let purchasedQty = 0;
+    let dispensedQty = 0;
+    let warehouseQty = 0;
+    let warehouseAmount = 0;
+    let combinedQty = 0;
+    let combinedAmount = 0;
+
+    for (const p of filteredProducts) {
+      purchasedQty += p.totalPurchasedQty;
+      dispensedQty += p.totalDispensedQty;
+      warehouseQty += p.warehouseQty;
+      warehouseAmount += p.warehouseAmount;
+      combinedQty += p.combinedQty;
+      combinedAmount += p.combinedAmount;
+      for (const st of stores) {
+        const s = p.machineQtyByStore[st.id];
+        byStore[st.id] += s?.qty ?? 0;
+        amountByStore[st.id] += s?.amount ?? 0;
+      }
+    }
+
+    return {
+      purchasedQty,
+      dispensedQty,
+      warehouseQty,
+      warehouseAmount,
+      byStore,
+      amountByStore,
+      combinedQty,
+      combinedAmount,
+    };
+  }, [filteredProducts, stores]);
+
   // Keep selected set synced with existing products
   useEffect(() => {
     const validNames = new Set(products.map((p) => p.productName));
@@ -957,25 +1003,35 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
         <div className="bg-white border border-slate-200 rounded-xl p-5">
           <p className="text-xs font-medium text-slate-500">
-            기계 투입 재고 ({state.storeName} · 1~{state.machines.length}번 슬롯 잔여)
+            전 매장 기계내재고 ({stores.length}개 매장 합계)
           </p>
           <p className="mt-2 text-2xl font-bold text-blue-700 font-mono-num">
             {formatKRW(totals.machineAmount)}
           </p>
           <p className="mt-1 text-xs text-slate-500 font-mono-num">
-            투입 수량 {formatNumber(totals.machineQty)}개
+            투입 잔여 {formatNumber(totals.machineQty)}개
+            {stores.length > 1 && (
+              <span className="block text-[11px] text-slate-400 mt-0.5 truncate">
+                {stores
+                  .map(
+                    (st) =>
+                      `${st.name} ${formatNumber(totals.machineQtyByStore[st.id]?.qty ?? 0)}개`
+                  )
+                  .join(' · ')}
+              </span>
+            )}
           </p>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5">
           <p className="text-xs font-medium text-slate-500">
-            총 합계 재고 (공용 창고 + 현재 매장 기계)
+            총 합계 재고 (보관 + 전 매장 기계내재고)
           </p>
           <p className="mt-2 text-2xl font-bold text-emerald-700 font-mono-num">
             {formatKRW(totals.combinedAmount)}
           </p>
           <p className="mt-1 text-xs text-slate-500 font-mono-num">
-            전체 합계 {formatNumber(totals.combinedQty)}개
+            합계 {formatNumber(totals.combinedQty)}개 · 누적 배출 {formatNumber(totals.totalDispensedQty)}개
           </p>
         </div>
 
@@ -1668,7 +1724,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         )}
       </section>
 
-      {/* Product Dual Stock Table (Warehouse vs Machine vs Combined) */}
+      {/* Product Dual Stock Table (Warehouse vs Per-Store Machine Stock vs Combined) */}
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
           <div>
@@ -1676,7 +1732,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               제품별 보관 재고 · 기계 투입 재고 현황 ({filteredProducts.length}종)
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              공용 창고 사입 수량에서 전 매장 기계 순투입을 차감한 보관 재고(공용 창고)와 현재 매장({state.storeName}) 기계 슬롯의 투입 재고 합계를 분리 표시합니다.
+              보관 재고(누적 사입 - 전 매장 순투입), 누적 배출, 각 매장별 기계내재고, 총 합계 재고(= 누적 사입 - 누적 배출)를 일치시켜 표시합니다.
             </p>
           </div>
 
@@ -1723,6 +1779,16 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 )}
               </div>
             )}
+
+            <button
+              type="button"
+              onClick={onRecalculateInventoryFromLogs}
+              title="전 매장의 일일 입출고 로그를 기준으로 모든 기계 슬롯의 현재 잔여 재고를 다시 계산해 동기화합니다."
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-blue-600" />
+              <span>로그 기준 재고 재계산</span>
+            </button>
 
             <div className="relative w-44">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 z-10 pointer-events-none" />
@@ -1774,20 +1840,35 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   />
                 </th>
                 <th className="py-2.5 px-3 text-left font-medium">제품명</th>
-                <th className="py-2.5 px-3 text-right font-medium">실단가 (VAT포함)</th>
-                <th className="py-2.5 px-3 text-right font-medium">누적 사입</th>
-                <th className="py-2.5 px-3 text-right font-medium">전 매장 순투입</th>
-                <th className="py-2.5 px-3 text-right font-medium">보관 재고 (공용 창고)</th>
-                <th className="py-2.5 px-3 text-right font-medium">
-                  기계 투입 재고 ({state.storeName})
+                <th className="py-2.5 px-3 text-right font-medium whitespace-nowrap">
+                  실단가 (VAT포함)
                 </th>
-                <th className="py-2.5 px-4 text-right font-medium">총 합계 재고</th>
+                <th className="py-2.5 px-3 text-right font-medium whitespace-nowrap">
+                  누적 사입
+                </th>
+                <th className="py-2.5 px-3 text-right font-medium whitespace-nowrap">
+                  누적 배출
+                </th>
+                <th className="py-2.5 px-3 text-right font-medium whitespace-nowrap">
+                  보관 재고 (공용 창고)
+                </th>
+                {stores.map((st) => (
+                  <th
+                    key={st.id}
+                    className="py-2.5 px-3 text-right font-medium whitespace-nowrap"
+                  >
+                    기계내재고({st.name})
+                  </th>
+                ))}
+                <th className="py-2.5 px-4 text-right font-medium whitespace-nowrap">
+                  총 합계 재고
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {filteredProducts.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-10 text-center text-slate-500">
+                  <td colSpan={7 + stores.length} className="py-10 text-center text-slate-500">
                     조건에 해당하는 재고 품목이 없습니다.
                   </td>
                 </tr>
@@ -1819,7 +1900,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                           </span>
                         )}
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono-num text-slate-700">
+                      <td className="py-2.5 px-3 text-right font-mono-num text-slate-700 whitespace-nowrap">
                         <span className="font-medium text-slate-900">
                           {formatKRW(unitVatInc)}
                         </span>
@@ -1829,13 +1910,13 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                           </span>
                         )}
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono-num text-slate-600">
+                      <td className="py-2.5 px-3 text-right font-mono-num text-slate-600 whitespace-nowrap">
                         {formatNumber(p.totalPurchasedQty)}개
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono-num text-amber-700">
-                        {formatNumber(p.totalSuppliedQty)}개
+                      <td className="py-2.5 px-3 text-right font-mono-num text-rose-700 whitespace-nowrap">
+                        {formatNumber(p.totalDispensedQty)}개
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono-num">
+                      <td className="py-2.5 px-3 text-right font-mono-num whitespace-nowrap">
                         <span
                           className={`font-semibold ${
                             p.warehouseQty < 0 ? 'text-rose-700' : 'text-slate-900'
@@ -1847,16 +1928,39 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                           {formatKRW(p.warehouseAmount)}
                         </span>
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono-num">
-                        <span className="font-semibold text-blue-700">
-                          {formatNumber(p.machineQty)}개
-                        </span>
-                        <span className="block text-[11px] text-slate-500">
-                          {formatKRW(p.machineAmount)}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-4 text-right font-mono-num">
-                        <span className="font-bold text-emerald-700">
+                      {stores.map((st) => {
+                        const storeStock = p.machineQtyByStore[st.id] ?? {
+                          qty: 0,
+                          amount: 0,
+                        };
+                        return (
+                          <td
+                            key={st.id}
+                            className="py-2.5 px-3 text-right font-mono-num whitespace-nowrap"
+                          >
+                            <span
+                              className={`font-semibold ${
+                                storeStock.qty < 0
+                                  ? 'text-rose-700'
+                                  : storeStock.qty > 0
+                                    ? 'text-blue-700'
+                                    : 'text-slate-400'
+                              }`}
+                            >
+                              {formatNumber(storeStock.qty)}개
+                            </span>
+                            <span className="block text-[11px] text-slate-500">
+                              {formatKRW(storeStock.amount)}
+                            </span>
+                          </td>
+                        );
+                      })}
+                      <td className="py-2.5 px-4 text-right font-mono-num whitespace-nowrap">
+                        <span
+                          className={`font-bold ${
+                            p.combinedQty < 0 ? 'text-rose-700' : 'text-emerald-700'
+                          }`}
+                        >
                           {formatNumber(p.combinedQty)}개
                         </span>
                         <span className="block text-[11px] font-semibold text-emerald-700">
@@ -1868,6 +1972,50 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 })
               )}
             </tbody>
+            {filteredProducts.length > 0 && (
+              <tfoot className="bg-slate-50 border-t border-slate-200 text-xs font-semibold">
+                <tr>
+                  <td colSpan={3} className="py-3 px-4 text-slate-700">
+                    합계 ({filteredProducts.length}종)
+                  </td>
+                  <td className="py-3 px-3 text-right font-mono-num text-slate-700 whitespace-nowrap">
+                    {formatNumber(filteredProductTotals.purchasedQty)}개
+                  </td>
+                  <td className="py-3 px-3 text-right font-mono-num text-rose-700 whitespace-nowrap">
+                    {formatNumber(filteredProductTotals.dispensedQty)}개
+                  </td>
+                  <td className="py-3 px-3 text-right font-mono-num whitespace-nowrap">
+                    <span className="text-slate-900">
+                      {formatNumber(filteredProductTotals.warehouseQty)}개
+                    </span>
+                    <span className="block text-[11px] font-normal text-slate-500">
+                      {formatKRW(filteredProductTotals.warehouseAmount)}
+                    </span>
+                  </td>
+                  {stores.map((st) => (
+                    <td
+                      key={st.id}
+                      className="py-3 px-3 text-right font-mono-num whitespace-nowrap"
+                    >
+                      <span className="text-blue-700">
+                        {formatNumber(filteredProductTotals.byStore[st.id] ?? 0)}개
+                      </span>
+                      <span className="block text-[11px] font-normal text-slate-500">
+                        {formatKRW(filteredProductTotals.amountByStore[st.id] ?? 0)}
+                      </span>
+                    </td>
+                  ))}
+                  <td className="py-3 px-4 text-right font-mono-num whitespace-nowrap">
+                    <span className="font-bold text-emerald-700">
+                      {formatNumber(filteredProductTotals.combinedQty)}개
+                    </span>
+                    <span className="block text-[11px] font-semibold text-emerald-700">
+                      {formatKRW(filteredProductTotals.combinedAmount)}
+                    </span>
+                  </td>
+                </tr>
+              </tfoot>
+            )}
           </table>
         </div>
       </section>
@@ -2362,7 +2510,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     <th className="py-2 px-2 text-right font-medium w-32">실단가 (VAT포함)</th>
                     <th className="py-2 px-2 text-right font-medium w-28">공용 창고 (개)</th>
                     <th className="py-2 px-2.5 text-right font-medium w-28">
-                      {state.storeName} 기계
+                      전 매장 기계내재고
                     </th>
                   </tr>
                 </thead>

@@ -594,6 +594,31 @@ export async function syncMachineDoc(
   }
 }
 
+export async function syncMachinesBatch(
+  uid: string,
+  machines: MachineConfig[],
+  localStoreId = 'primary'
+) {
+  if (machines.length === 0) return;
+  const fsStoreId = toFirestoreStoreId(uid, localStoreId);
+  const path = `stores/${fsStoreId}/machines`;
+  try {
+    for (let i = 0; i < machines.length; i += 400) {
+      const chunk = machines.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const machine of chunk) {
+        batch.set(
+          doc(db, 'stores', fsStoreId, 'machines', String(machine.id)),
+          sanitizeMachinePayload(uid, machine)
+        );
+      }
+      await batch.commit();
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
 export async function deleteMachineDoc(
   uid: string,
   machineId: number,

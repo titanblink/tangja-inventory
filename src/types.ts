@@ -87,6 +87,13 @@ export interface DaySummary {
   hasData: boolean;
 }
 
+export interface StoreMachineStockSummary {
+  storeId: string;
+  storeName: string;
+  qty: number;
+  amount: number;
+}
+
 export interface ProductInventorySummary {
   productName: string;
   latestUnitPrice: number;
@@ -94,12 +101,14 @@ export interface ProductInventorySummary {
   totalPurchasedQty: number;
   totalPurchasedAmount: number;
   totalSuppliedQty: number;
-  warehouseQty: number; // 총 사입 - 누적 투입 (창고 보관 수량)
+  totalDispensedQty: number;
+  warehouseQty: number; // 총 사입 - 전 매장 순투입 (창고 보관 수량)
   warehouseAmount: number; // 창고 보관 금액
-  machineQty: number; // 현재 기계(사용/전체)에 남아있는 수량
-  machineAmount: number; // 현재 기계 투입 재고 금액
-  combinedQty: number; // 창고 + 기계 합계 수량
-  combinedAmount: number; // 창고 + 기계 합계 금액
+  machineQty: number; // 전 매장 기계내재고 합계 (초기 + 보충 - 배출 - 회수)
+  machineAmount: number; // 전 매장 기계내재고 금액 합계
+  machineQtyByStore: Record<string, StoreMachineStockSummary>;
+  combinedQty: number; // 보관 재고 + 전 매장 기계내재고 합계 (= 누적 사입 - 누적 배출)
+  combinedAmount: number; // 창고 + 전 매장 기계 합계 금액
   lastPurchaseDate: string;
 }
 

@@ -293,19 +293,24 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       delete timersRef.current[key];
     }
 
+    const pendingDraft = slotDraftsRef.current[key];
+    const hasPending = Boolean(pendingDraft && Object.keys(pendingDraft).length > 0);
+    const hasOverride = Boolean(overridePatch && Object.keys(overridePatch).length > 0);
+    if (!hasPending && !hasOverride) {
+      return;
+    }
+
     const machine = ctx.state.machines.find((m) => m.id === machineId);
     const slot = machine?.slots.find((s) => s.slotIndex === slotIndex);
     if (!machine || !slot) return;
 
     const currentDraft: SlotDraft = {
-      ...(slotDraftsRef.current[key] ?? {}),
+      ...(pendingDraft ?? {}),
       ...(overridePatch ?? {}),
     };
-    const saved = ctx.dayLogsBySlot.get(`${machineId}::${slotIndex}`) ?? {
-      initialQty: 0,
-      supplyQty: 0,
-      dispenseQty: 0,
-    };
+
+    // Atomically consume the draft before syncing so re-entrant blur/tab-switch events cannot double-apply
+    delete slotDraftsRef.current[key];
 
     const productName =
       currentDraft.productName !== undefined
@@ -320,27 +325,20 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
           ? autoPrice
           : slot.unitPrice || 0;
 
-    const targetReplenish =
-      currentDraft.replenishQty !== undefined
-        ? Math.max(0, Math.round(Number(currentDraft.replenishQty) || 0))
-        : saved.supplyQty;
-    const targetDispense =
-      currentDraft.dispenseQty !== undefined
-        ? Math.max(0, Math.round(Number(currentDraft.dispenseQty) || 0))
-        : saved.dispenseQty;
-    const targetInitial =
-      currentDraft.initialQty !== undefined
-        ? Math.max(0, Math.round(Number(currentDraft.initialQty) || 0))
-        : saved.initialQty;
-
     const payload: SlotDailyAutoSyncPayload = {
       machineId,
       slotIndex,
       productName,
       unitPrice,
-      replenishQty: targetReplenish,
-      dispenseQty: targetDispense,
-      initialQty: targetInitial,
+      ...(currentDraft.replenishQty !== undefined
+        ? { replenishQty: Math.max(0, Math.round(Number(currentDraft.replenishQty) || 0)) }
+        : {}),
+      ...(currentDraft.dispenseQty !== undefined
+        ? { dispenseQty: Math.max(0, Math.round(Number(currentDraft.dispenseQty) || 0)) }
+        : {}),
+      ...(currentDraft.initialQty !== undefined
+        ? { initialQty: Math.max(0, Math.round(Number(currentDraft.initialQty) || 0)) }
+        : {}),
     };
 
     const result = ctx.onSyncSlotDailyEntry(ctx.dateStr, payload);
@@ -354,7 +352,6 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       return;
     }
 
-    delete slotDraftsRef.current[key];
     setSlotDrafts((prev) => {
       if (!(key in prev)) return prev;
       const next = { ...prev };
@@ -367,6 +364,22 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       delete next[key];
       return next;
     });
+  };
+
+  const flushAllPendingSlotSyncs = () => {
+    const ctx = latestContextRef.current;
+    const prefix = `${ctx.storeScopeKey}::${ctx.dateStr}::`;
+    const pendingKeys = Object.keys(slotDraftsRef.current).filter((k) =>
+      k.startsWith(prefix)
+    );
+    for (const k of pendingKeys) {
+      const parts = k.slice(prefix.length).split('::');
+      const mId = Number(parts[0]);
+      const sIdx = Number(parts[1]);
+      if (Number.isFinite(mId) && Number.isFinite(sIdx)) {
+        flushSlotSync(mId, sIdx);
+      }
+    }
   };
 
   const scheduleSlotSync = (
@@ -438,6 +451,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     Boolean(slot && (slot.productName.trim() !== '' || (slot.quantity || 0) > 0));
 
   const handleMachineSelectChange = (nextMachineId: number) => {
+    flushAllPendingSlotSyncs();
     const m = state.machines.find((item) => item.id === nextMachineId) ?? state.machines[0];
     if (!m) {
       setSelectedMachineId(1);
@@ -464,6 +478,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
   }, [state.activeStoreId, selectedMachine?.type]);
 
   const handleSlotSelectChange = (slotIdx: number) => {
+    flushAllPendingSlotSyncs();
     setSelectedSlotIndex(slotIdx);
   };
 
@@ -744,6 +759,16 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     () => supplyLogs.filter((l) => l.type === 'dispense').length,
     [supplyLogs]
   );
+
+  const selectedMachineDispense = selectedMachine
+    ? (dispensedByMachine.get(selectedMachine.id) ?? 0)
+    : 0;
+  const selectedMachineSupply = selectedMachine
+    ? (supplyByMachine.get(selectedMachine.id)?.replenishQty ?? 0)
+    : 0;
+  const selectedMachineInitial = selectedMachine
+    ? (supplyByMachine.get(selectedMachine.id)?.initialQty ?? 0)
+    : 0;
 
   const marginPct =
     summary.revenue > 0 ? ((summary.profit / summary.revenue) * 100).toFixed(1) : '0.0';
@@ -1086,23 +1111,23 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
               )}
             </div>
             <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs bg-slate-50 border border-slate-200/80 rounded-lg px-3 py-2">
-              <span className="text-slate-500">당일 수량 요약</span>
+              <span className="font-medium text-slate-700">
+                {selectedMachine
+                  ? `${selectedMachine.id}번 기계 당일 요약`
+                  : '선택 기계 당일 요약'}
+              </span>
               <div className="flex items-center gap-3 font-mono-num font-semibold">
                 <span className="text-rose-700">
-                  배출 -{formatNumber(summary.dispenseCount)}개
+                  배출 {selectedMachineDispense > 0 ? `-${formatNumber(selectedMachineDispense)}` : '0'}개
                 </span>
                 <span className="text-slate-300">|</span>
                 <span className="text-amber-700">
-                  보충 {summary.supplyCount > 0 ? `+${formatNumber(summary.supplyCount)}` : formatNumber(summary.supplyCount)}개
+                  보충 {selectedMachineSupply > 0 ? `+${formatNumber(selectedMachineSupply)}` : `${formatNumber(selectedMachineSupply)}`}개
                 </span>
-                {summary.initialCount > 0 && (
-                  <>
-                    <span className="text-slate-300">|</span>
-                    <span className="text-blue-700">
-                      초기 +{formatNumber(summary.initialCount)}개
-                    </span>
-                  </>
-                )}
+                <span className="text-slate-300">|</span>
+                <span className="text-blue-700">
+                  초기 {selectedMachineInitial > 0 ? `+${formatNumber(selectedMachineInitial)}` : '0'}개
+                </span>
               </div>
             </div>
 
@@ -1118,7 +1143,10 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                     type="button"
                     role="tab"
                     aria-selected={isSettlementTab}
-                    onClick={() => setPanelTab('settlement')}
+                    onClick={() => {
+                      flushAllPendingSlotSyncs();
+                      setPanelTab('settlement');
+                    }}
                     className={`py-2 px-3 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
                       isSettlementTab
                         ? 'bg-slate-900 text-white shadow-xs'
@@ -1131,7 +1159,10 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                     type="button"
                     role="tab"
                     aria-selected={!isSettlementTab}
-                    onClick={() => setPanelTab('initial')}
+                    onClick={() => {
+                      flushAllPendingSlotSyncs();
+                      setPanelTab('initial');
+                    }}
                     className={`py-2 px-3 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
                       !isSettlementTab
                         ? 'bg-blue-600 text-white shadow-xs'

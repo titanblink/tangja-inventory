@@ -11,6 +11,7 @@ import type {
   PurchaseRecord,
   ReplenishmentAlert,
   StoreBranch,
+  StoreMachineStockSummary,
 } from '../types.ts';
 
 export const MACHINE_TYPE_LABELS: Record<MachineType, string> = {
@@ -585,23 +586,105 @@ export function computeAllTimeCashflow(state: AppState) {
   };
 }
 
+export interface BranchSlotStockState {
+  balance: number;
+  activeProductKey: string;
+  activeProductName: string;
+  activeUnitPrice: number;
+  resetOccurred: boolean;
+}
+
 /**
- * Computes per-product inventory across:
- * 1) Total Purchases (사입)
- * 2) Total Supplied to Machines (누적 투입 차감)
- * 3) Warehouse Stock (창고 재고 = 총 사입 - 누적 투입)
- * 4) Machine Stock (현재 기계(1~20)에 들어가 있는 재고)
- * 5) Combined Stock (창고 + 기계 합계)
+ * Deterministically reconstructs each machine slot's remaining stock from
+ * chronological dailyRecords logs (initial + supply - dispense - return/recall).
+ */
+export function computeBranchSlotStockMap(
+  branch: StoreBranch
+): Map<string, BranchSlotStockState> {
+  const slotMap = new Map<string, BranchSlotStockState>();
+  const sortedRecords = Object.values(branch.dailyRecords || {}).sort((a, b) =>
+    a.date.localeCompare(b.date)
+  );
+
+  for (const rec of sortedRecords) {
+    for (const log of rec.supplyLogs || []) {
+      const slotKey = `${log.machineId}::${log.slotIndex}`;
+      const qty = Math.max(0, Math.round(Number(log.quantity) || 0));
+      const cleanName = normalizeProductName(log.productName || '');
+      const nameKey = cleanName.toLowerCase();
+      const unitPrice = Math.max(0, Math.round(Number(log.unitPrice) || 0));
+
+      const entry: BranchSlotStockState = slotMap.get(slotKey) ?? {
+        balance: 0,
+        activeProductKey: '',
+        activeProductName: '',
+        activeUnitPrice: 0,
+        resetOccurred: false,
+      };
+
+      if (log.type === 'recall') {
+        // [새제품 공급] clears the slot and recalls items to warehouse
+        entry.balance = 0;
+        entry.activeProductKey = '';
+        entry.activeProductName = '';
+        entry.activeUnitPrice = 0;
+        entry.resetOccurred = true;
+      } else if (log.type === 'return') {
+        entry.balance = Math.max(0, entry.balance - qty);
+        entry.resetOccurred = true;
+        if (entry.balance <= 0) {
+          entry.balance = 0;
+          entry.activeProductKey = '';
+          entry.activeProductName = '';
+          entry.activeUnitPrice = 0;
+        }
+      } else if (log.type === 'dispense') {
+        entry.balance = Math.max(0, entry.balance - qty);
+      } else {
+        // 'initial' | 'supply' | undefined
+        if (
+          (entry.resetOccurred && nameKey && nameKey !== entry.activeProductKey) ||
+          (entry.resetOccurred && entry.balance <= 0)
+        ) {
+          entry.balance = qty;
+        } else {
+          entry.balance += qty;
+        }
+        entry.resetOccurred = false;
+        if (cleanName) {
+          entry.activeProductKey = nameKey;
+          entry.activeProductName = cleanName;
+        }
+        if (unitPrice > 0) {
+          entry.activeUnitPrice = unitPrice;
+        }
+      }
+
+      slotMap.set(slotKey, entry);
+    }
+  }
+
+  return slotMap;
+}
+
+/**
+ * Computes per-product inventory strictly enforcing the accounting identity:
+ * - 보관 재고(공용 창고) = 누적 사입 - 전 매장 순투입(초기 + 보충 - 회수/반납)
+ * - 각 매장 기계내재고 = 해당 매장 슬롯들의 (초기 + 보충 - 배출 - 회수/반납) 합계
+ * - 총 합계 재고 = 보관 재고 + 전 매장 기계내재고 합계 (= 누적 사입 - 누적 배출)
  */
 export function computeInventorySummaries(state: AppState): {
   products: ProductInventorySummary[];
+  stores: Array<{ id: string; name: string }>;
   totals: {
     totalPurchasedQty: number;
     totalPurchasedAmount: number;
+    totalDispensedQty: number;
     warehouseQty: number;
     warehouseAmount: number;
     machineQty: number;
     machineAmount: number;
+    machineQtyByStore: Record<string, StoreMachineStockSummary>;
     combinedQty: number;
     combinedAmount: number;
   };
@@ -613,10 +696,12 @@ export function computeInventorySummaries(state: AppState): {
     latestUnitPrice: number;
     latestDate: string;
     totalSuppliedQty: number;
-    machineQty: number;
-    machineAmount: number;
+    totalDispensedQty: number;
+    storeMachineQty: Record<string, number>;
   }
 
+  const allStores = getAllStores(state);
+  const storeList = allStores.map((b) => ({ id: b.id, name: b.name }));
   const map = new Map<string, Accumulator>();
 
   const ensure = (rawName: string): Accumulator => {
@@ -631,8 +716,8 @@ export function computeInventorySummaries(state: AppState): {
         latestUnitPrice: 0,
         latestDate: '',
         totalSuppliedQty: 0,
-        machineQty: 0,
-        machineAmount: 0,
+        totalDispensedQty: 0,
+        storeMachineQty: {},
       };
       map.set(key, item);
     }
@@ -653,15 +738,27 @@ export function computeInventorySummaries(state: AppState): {
     acc.latestDate = p.date;
   }
 
-  // 2. Daily supply/return logs across ALL stores (shared warehouse stock deductions)
-  const allStores = getAllStores(state);
+  // 2. Daily supply / dispense / return / recall logs across ALL stores
   for (const branch of allStores) {
     for (const rec of Object.values(branch.dailyRecords || {})) {
       for (const log of rec.supplyLogs || []) {
-        if (!log.productName.trim() || log.type === 'dispense') continue;
+        if (!log.productName.trim()) continue;
         const acc = ensure(log.productName);
-        const sign = log.type === 'return' || log.type === 'recall' ? -1 : 1;
-        acc.totalSuppliedQty += sign * (Number(log.quantity) || 0);
+        const qty = Math.max(0, Math.round(Number(log.quantity) || 0));
+        if (log.type === 'dispense') {
+          acc.totalDispensedQty += qty;
+          acc.storeMachineQty[branch.id] =
+            (acc.storeMachineQty[branch.id] ?? 0) - qty;
+        } else if (log.type === 'return' || log.type === 'recall') {
+          acc.totalSuppliedQty -= qty;
+          acc.storeMachineQty[branch.id] =
+            (acc.storeMachineQty[branch.id] ?? 0) - qty;
+        } else {
+          // 'initial' | 'supply' | undefined
+          acc.totalSuppliedQty += qty;
+          acc.storeMachineQty[branch.id] =
+            (acc.storeMachineQty[branch.id] ?? 0) + qty;
+        }
         if (acc.latestUnitPrice === 0 && log.unitPrice > 0) {
           acc.latestUnitPrice = log.unitPrice;
         }
@@ -669,17 +766,15 @@ export function computeInventorySummaries(state: AppState): {
     }
   }
 
-  // 3. Current stock inside machines for the ACTIVE store only
-  for (const m of state.machines) {
-    for (const slot of m.slots) {
-      if (!slot.productName.trim()) continue;
-      const qty = Math.max(0, Number(slot.quantity) || 0);
-      const acc = ensure(slot.productName);
-      const effectivePrice = slot.unitPrice > 0 ? slot.unitPrice : acc.latestUnitPrice;
-      acc.machineQty += qty;
-      acc.machineAmount += qty * effectivePrice;
-      if (acc.latestUnitPrice === 0 && slot.unitPrice > 0) {
-        acc.latestUnitPrice = slot.unitPrice;
+  // 3. Fallback unit price lookup from machine slots across all stores (never alters logged stock counts)
+  for (const branch of allStores) {
+    for (const m of branch.machines) {
+      for (const slot of m.slots) {
+        if (!slot.productName.trim()) continue;
+        const acc = ensure(slot.productName);
+        if (acc.latestUnitPrice === 0 && slot.unitPrice > 0) {
+          acc.latestUnitPrice = slot.unitPrice;
+        }
       }
     }
   }
@@ -687,10 +782,20 @@ export function computeInventorySummaries(state: AppState): {
   const products: ProductInventorySummary[] = [];
   let totalPurchasedQty = 0;
   let totalPurchasedAmount = 0;
+  let totalDispensedQty = 0;
   let warehouseQtyTotal = 0;
   let warehouseAmountTotal = 0;
   let machineQtyTotal = 0;
   let machineAmountTotal = 0;
+  const totalsByStore: Record<string, StoreMachineStockSummary> = {};
+  for (const st of storeList) {
+    totalsByStore[st.id] = {
+      storeId: st.id,
+      storeName: st.name,
+      qty: 0,
+      amount: 0,
+    };
+  }
 
   for (const acc of map.values()) {
     const avgUnitPrice =
@@ -701,13 +806,31 @@ export function computeInventorySummaries(state: AppState): {
 
     const warehouseQty = acc.totalPurchasedQty - acc.totalSuppliedQty;
     const warehouseAmount = warehouseQty * valuationPrice;
-    const machineQty = acc.machineQty;
-    const machineAmount = acc.machineAmount;
+
+    const machineQtyByStore: Record<string, StoreMachineStockSummary> = {};
+    let machineQty = 0;
+    let machineAmount = 0;
+    for (const st of storeList) {
+      const storeQty = acc.storeMachineQty[st.id] ?? 0;
+      const storeAmount = storeQty * valuationPrice;
+      machineQtyByStore[st.id] = {
+        storeId: st.id,
+        storeName: st.name,
+        qty: storeQty,
+        amount: storeAmount,
+      };
+      machineQty += storeQty;
+      machineAmount += storeAmount;
+      totalsByStore[st.id].qty += storeQty;
+      totalsByStore[st.id].amount += storeAmount;
+    }
+
     const combinedQty = warehouseQty + machineQty;
     const combinedAmount = warehouseAmount + machineAmount;
 
     totalPurchasedQty += acc.totalPurchasedQty;
     totalPurchasedAmount += acc.totalPurchasedAmount;
+    totalDispensedQty += acc.totalDispensedQty;
     warehouseQtyTotal += warehouseQty;
     warehouseAmountTotal += warehouseAmount;
     machineQtyTotal += machineQty;
@@ -720,27 +843,36 @@ export function computeInventorySummaries(state: AppState): {
       totalPurchasedQty: acc.totalPurchasedQty,
       totalPurchasedAmount: acc.totalPurchasedAmount,
       totalSuppliedQty: acc.totalSuppliedQty,
+      totalDispensedQty: acc.totalDispensedQty,
       warehouseQty,
       warehouseAmount,
       machineQty,
       machineAmount,
+      machineQtyByStore,
       combinedQty,
       combinedAmount,
       lastPurchaseDate: acc.latestDate,
     });
   }
 
-  products.sort((a, b) => b.combinedAmount - a.combinedAmount || a.productName.localeCompare(b.productName, 'ko'));
+  products.sort(
+    (a, b) =>
+      b.combinedAmount - a.combinedAmount ||
+      a.productName.localeCompare(b.productName, 'ko')
+  );
 
   return {
     products,
+    stores: storeList,
     totals: {
       totalPurchasedQty,
       totalPurchasedAmount,
+      totalDispensedQty,
       warehouseQty: warehouseQtyTotal,
       warehouseAmount: warehouseAmountTotal,
       machineQty: machineQtyTotal,
       machineAmount: machineAmountTotal,
+      machineQtyByStore: totalsByStore,
       combinedQty: warehouseQtyTotal + machineQtyTotal,
       combinedAmount: warehouseAmountTotal + machineAmountTotal,
     },

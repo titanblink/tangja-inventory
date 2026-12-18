@@ -30,6 +30,7 @@ import {
   subscribeStoreFromFirestore,
   syncDailyLedgerDoc,
   syncMachineDoc,
+  syncMachinesBatch,
   syncPurchasesBatch,
   syncStoreName,
   updatePurchasesBatch,
@@ -48,6 +49,7 @@ import type {
   SupplyLogItem,
 } from './types';
 import {
+  computeBranchSlotStockMap,
   computeInventorySummaries,
   getAllStores,
   getSlotLiveMetrics,
@@ -1073,7 +1075,13 @@ export default function App() {
       }
 
       const metrics = getSlotLiveMetrics(slot, dateStr);
-      const stockAfterSupply = metrics.machineStock + deltaInitial + deltaSupply;
+      const prevLogMap = computeBranchSlotStockMap(branch);
+      const slotKey = `${payload.machineId}::${payload.slotIndex}`;
+      const prevSlotLog = prevLogMap.get(slotKey);
+      const useLogStock = Boolean(prevSlotLog) || targetInitial > 0;
+      const baseStock = useLogStock ? prevSlotLog?.balance ?? 0 : metrics.machineStock;
+
+      const stockAfterSupply = baseStock + deltaInitial + deltaSupply;
       if (stockAfterSupply < 0) {
         blockedError = '이미 배출된 수량보다 초기·보충 수량을 적게 줄일 수 없습니다.';
         return prev;
@@ -1082,7 +1090,6 @@ export default function App() {
         blockedError = `배출수량이 현재 잔여 재고(${stockAfterSupply.toLocaleString('ko-KR')}개)보다 많아 반영할 수 없습니다.`;
         return prev;
       }
-      const nextMachineStock = Math.max(0, stockAfterSupply - deltaDispense);
 
       const logProductName =
         resolvedName || `${payload.machineId}번(${payload.slotIndex}칸) 제품`;
@@ -1127,17 +1134,31 @@ export default function App() {
         });
       }
 
+      const nextRecordCandidate: DailyRecord = {
+        ...existingRecord,
+        supplyLogs: [...keptLogs, ...rebuiltSlotLogs],
+      };
+
       const logsChanged =
         hasQtyChange ||
         ((targetInitial > 0 || targetSupply > 0 || targetDispense > 0) &&
           (nameChanged || priceChanged));
 
       if (logsChanged) {
-        updatedRecord = {
-          ...existingRecord,
-          supplyLogs: [...keptLogs, ...rebuiltSlotLogs],
-        };
+        updatedRecord = nextRecordCandidate;
       }
+
+      const nextBranchRecords = updatedRecord
+        ? { ...branch.dailyRecords, [dateStr]: updatedRecord }
+        : branch.dailyRecords;
+      const nextLogMap = computeBranchSlotStockMap({
+        ...branch,
+        dailyRecords: nextBranchRecords,
+      });
+      const nextLogBalance = nextLogMap.get(slotKey)?.balance ?? 0;
+      const nextMachineStock = useLogStock
+        ? Math.max(0, nextLogBalance)
+        : Math.max(0, stockAfterSupply - deltaDispense);
 
       didMutate = true;
 
@@ -1761,6 +1782,82 @@ export default function App() {
     }
 
     showToast(`${edits.length}개 제품의 재고 정보를 수정했습니다.`);
+  };
+
+  const handleRecalculateInventoryFromLogs = () => {
+    const machinesToSyncByStore = new Map<string, MachineConfig[]>();
+    let correctedSlots = 0;
+
+    updateAppState((prev) => {
+      const allStores = getAllStores(prev);
+      const activeId = prev.activeStoreId || allStores[0]?.id || 'primary';
+
+      const nextStores: StoreBranch[] = allStores.map((branch) => {
+        const slotStockMap = computeBranchSlotStockMap(branch);
+        const changedMachines: MachineConfig[] = [];
+
+        const nextMachines = branch.machines.map((m) => {
+          let machineChanged = false;
+          const nextSlots = m.slots.map((s) => {
+            const slotKey = `${m.id}::${s.slotIndex}`;
+            const entry = slotStockMap.get(slotKey);
+            const expectedQty = !s.productName.trim()
+              ? 0
+              : Math.max(0, entry?.balance ?? 0);
+            if (expectedQty === (s.quantity || 0)) {
+              return s;
+            }
+            machineChanged = true;
+            correctedSlots += 1;
+            return {
+              ...s,
+              quantity: expectedQty,
+            };
+          });
+
+          if (!machineChanged) return m;
+          const updatedMachine = { ...m, slots: nextSlots };
+          changedMachines.push(updatedMachine);
+          return updatedMachine;
+        });
+
+        if (changedMachines.length > 0) {
+          machinesToSyncByStore.set(branch.id, changedMachines);
+        }
+
+        return {
+          ...branch,
+          machines: nextMachines,
+        };
+      });
+
+      if (correctedSlots === 0) {
+        return prev;
+      }
+
+      const activeBranch =
+        nextStores.find((b) => b.id === activeId) ?? nextStores[0];
+
+      return {
+        ...prev,
+        stores: nextStores,
+        machines: activeBranch.machines,
+      };
+    });
+
+    if (user && machinesToSyncByStore.size > 0) {
+      for (const [targetStoreId, list] of machinesToSyncByStore.entries()) {
+        syncMachinesBatch(user.uid, list, targetStoreId);
+      }
+    }
+
+    if (correctedSlots > 0) {
+      showToast(
+        `입출고 로그 기준으로 ${correctedSlots}개 슬롯의 기계 내 재고를 재계산하여 동기화했습니다.`
+      );
+    } else {
+      showToast('모든 매장의 기계 내 재고가 이미 입출고 로그와 정확히 일치합니다.');
+    }
   };
 
   const handleQuickReplenishSlot = (
@@ -2644,6 +2741,7 @@ export default function App() {
             onDeletePurchase={handleDeletePurchase}
             onEditInventoryProducts={handleEditInventoryProducts}
             onDeleteInventoryProducts={handleDeleteInventoryProducts}
+            onRecalculateInventoryFromLogs={handleRecalculateInventoryFromLogs}
           />
         )}
 
