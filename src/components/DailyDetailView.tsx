@@ -174,7 +174,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
   const dayLogsBySlotProduct = useMemo(() => {
     const map = new Map<
       string,
-      { initialQty: number; supplyQty: number; dispenseQty: number }
+      { initialQty: number; supplyQty: number; dispenseQty: number; auditNet: number }
     >();
     const activeKeysBySlot = new Map<string, Set<string>>();
 
@@ -190,9 +190,6 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
         }
         continue;
       }
-      if (isAuditAdjustmentLog(log)) {
-        continue;
-      }
       const prodKey = normalizeProductName(log.productName || '').toLowerCase();
       const fullKey = `${slotPrefix}::${prodKey}`;
       let keySet = activeKeysBySlot.get(slotPrefix);
@@ -206,9 +203,13 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
         initialQty: 0,
         supplyQty: 0,
         dispenseQty: 0,
+        auditNet: 0,
       };
       const qty = Math.max(0, Math.round(Number(log.quantity) || 0));
-      if (log.type === 'initial') {
+      if (isAuditAdjustmentLog(log)) {
+        const delta = log.type === 'dispense' ? -qty : qty;
+        map.set(fullKey, { ...prev, auditNet: prev.auditNet + delta });
+      } else if (log.type === 'initial') {
         map.set(fullKey, { ...prev, initialQty: prev.initialQty + qty });
       } else if (log.type === 'dispense') {
         map.set(fullKey, { ...prev, dispenseQty: prev.dispenseQty + qty });
@@ -223,7 +224,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     machineId: number,
     slotIndex: number,
     productName: string
-  ): { initialQty: number; supplyQty: number; dispenseQty: number } => {
+  ): { initialQty: number; supplyQty: number; dispenseQty: number; auditNet: number } => {
     const cleanKey = normalizeProductName(productName).toLowerCase();
     const placeholderKey = `${machineId}번(${slotIndex}칸) 제품`.toLowerCase();
     const primary = cleanKey
@@ -232,7 +233,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     const placeholder = dayLogsBySlotProduct.get(
       `${machineId}::${slotIndex}::${placeholderKey}`
     );
-    return primary ?? placeholder ?? { initialQty: 0, supplyQty: 0, dispenseQty: 0 };
+    return primary ?? placeholder ?? { initialQty: 0, supplyQty: 0, dispenseQty: 0, auditNet: 0 };
   };
 
   const slotDraftsRef = useRef<Record<string, SlotDraft>>({});
@@ -435,14 +436,63 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
           ? autoPrice
           : dateHistory.unitPrice || 0;
 
+    let syncCurrentQty: number | undefined;
+    if (hasValidCurrentQty) {
+      const countedQtyVal = Math.max(0, Math.round(Number(currentDraft.currentQty) || 0));
+      const allStoresCtx = getAllStores(ctx.state);
+      const activeIdCtx = ctx.state.activeStoreId || allStoresCtx[0]?.id || 'primary';
+      const activeBranchCtx = allStoresCtx.find((b) => b.id === activeIdCtx) ?? allStoresCtx[0];
+      const ctxStockMap = computeBranchSlotStockMap(activeBranchCtx, ctx.dateStr);
+      const ctxSlotStock = cleanName
+        ? getSlotStockFromLogs(ctxStockMap, machineId, slotIndex, cleanName)
+        : 0;
+      const ctxLogs = ctx.state.dailyRecords[ctx.dateStr]?.supplyLogs ?? [];
+      const ctxCleanKey = normalizeProductName(cleanName).toLowerCase();
+      const ctxPlaceholderKey = `${machineId}번(${slotIndex}칸) 제품`.toLowerCase();
+      let ctxResetIdx = -1;
+      for (let i = ctxLogs.length - 1; i >= 0; i--) {
+        const l = ctxLogs[i];
+        if (
+          l.machineId === machineId &&
+          l.slotIndex === slotIndex &&
+          (l.type === 'recall' || l.type === 'return')
+        ) {
+          ctxResetIdx = i;
+          break;
+        }
+      }
+      let ctxSupply = 0;
+      let ctxDispense = 0;
+      let ctxAuditNet = 0;
+      for (let i = ctxResetIdx + 1; i < ctxLogs.length; i++) {
+        const l = ctxLogs[i];
+        if (l.machineId !== machineId || l.slotIndex !== slotIndex) continue;
+        if (l.type === 'recall' || l.type === 'return') continue;
+        const lk = normalizeProductName(l.productName || '').toLowerCase();
+        if (ctxCleanKey && lk !== ctxCleanKey && lk !== ctxPlaceholderKey) continue;
+        const q = Math.max(0, Math.round(Number(l.quantity) || 0));
+        if (isAuditAdjustmentLog(l)) {
+          ctxAuditNet += l.type === 'dispense' ? -q : q;
+        } else if (l.type === 'dispense') {
+          ctxDispense += q;
+        } else if (!l.type || l.type === 'supply') {
+          ctxSupply += q;
+        }
+      }
+      const ctxPreAuditStarting = Math.max(
+        0,
+        ctxSlotStock - ctxAuditNet - ctxSupply + ctxDispense
+      );
+      // Physical count <= 전일 잔여 is fully recorded via dispenseQty (avoid double subtraction)
+      syncCurrentQty = Math.max(ctxPreAuditStarting, countedQtyVal);
+    }
+
     const payload: SlotDailyAutoSyncPayload = {
       machineId,
       slotIndex,
       productName,
       unitPrice,
-      ...(hasValidCurrentQty
-        ? { currentQty: Math.max(0, Math.round(Number(currentDraft.currentQty) || 0)) }
-        : {}),
+      ...(syncCurrentQty !== undefined ? { currentQty: syncCurrentQty } : {}),
       ...(currentDraft.replenishQty !== undefined
         ? { replenishQty: Math.max(0, Math.round(Number(currentDraft.replenishQty) || 0)) }
         : {}),
@@ -604,7 +654,12 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     const productNameVal =
       draft.productName !== undefined ? draft.productName : dateHistory.productName;
     const cleanName = productNameVal.trim();
+    const parKey = getParDraftKey(machineId, slot.slotIndex);
     const slotPar = dateHistory.hasHistoryEntry ? dateHistory.parLevel : 0;
+    const effectivePar =
+      parDrafts[parKey] !== undefined
+        ? Math.max(0, Math.round(Number(parDrafts[parKey]) || 0))
+        : slotPar;
 
     const slotStock = cleanName ? getSlotUnifiedStock(machineId, slot, cleanName) : 0;
 
@@ -636,18 +691,29 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     const dispNum = Math.max(0, Math.round(Number(dispenseStr) || 0));
     const initNum = Math.max(0, Math.round(Number(initialStr) || 0));
 
-    // Pre-settlement machine stock from the single unified log source up to dateStr (default for 현재 수량)
-    const defaultStartingStock = Math.max(0, slotStock - saved.supplyQty + saved.dispenseQty);
+    // 고정 기준 수량: 전일 마감 잔여 또는 당일 초기 세팅 수량 (당일 실사·보충·배출 반영 전 기준)
+    const defaultStartingStock = Math.max(
+      0,
+      slotStock - saved.auditNet - saved.supplyQty + saved.dispenseQty
+    );
+    const defaultCountedStock = Math.max(
+      0,
+      defaultStartingStock + saved.auditNet - saved.dispenseQty
+    );
     const currentQtyStr =
-      draft.currentQty !== undefined ? draft.currentQty : String(defaultStartingStock);
+      draft.currentQty !== undefined ? draft.currentQty : String(defaultCountedStock);
     const currentNum =
       draft.currentQty !== undefined && draft.currentQty.trim() !== ''
         ? Math.max(0, Math.round(Number(draft.currentQty) || 0))
-        : defaultStartingStock;
+        : defaultCountedStock;
 
     const deltaInit = initNum - saved.initialQty;
     const deltaRep = repNum - saved.supplyQty;
-    const expectedRemaining = currentNum + deltaInit - dispNum + repNum;
+    // 반영 후 기계수량: [전일 잔여 - 배출수량 + 보충수량] (= [현장 실사 수량 + 보충수량])
+    const expectedRemaining =
+      currentNum > defaultStartingStock
+        ? currentNum + deltaInit + repNum
+        : defaultStartingStock + deltaInit - dispNum + repNum;
 
     const matchedInv = cleanName
       ? inventoryProducts.find(
@@ -668,7 +734,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       effectiveWarehouseNeed > 0 &&
       effectiveWarehouseNeed > matchedInv.warehouseQty;
 
-    const stockAfterSupply = currentNum + deltaInit + repNum;
+    const stockAfterSupply = Math.max(defaultStartingStock, currentNum) + deltaInit + repNum;
     const dispenseExceeded = dispNum > stockAfterSupply;
 
     return {
@@ -677,6 +743,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       saved,
       dateProductName: dateHistory.productName,
       slotPar,
+      effectivePar,
       productNameVal,
       cleanName,
       autoPrice,
@@ -739,6 +806,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     selectedMachine,
     slotDrafts,
     slotErrors,
+    parDrafts,
     dayLogsBySlotProduct,
     branchSlotStockMap,
     inventoryProducts,
@@ -775,9 +843,18 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     slotIndex: number,
     field: 'replenishQty' | 'dispenseQty',
     currentVal: number,
-    delta: number
+    delta: number,
+    baseStartingStock?: number
   ) => {
     const nextVal = Math.max(0, currentVal + delta);
+    if (field === 'dispenseQty' && baseStartingStock !== undefined) {
+      const nextCounted = Math.max(0, baseStartingStock - nextVal);
+      scheduleSlotSync(machineId, slotIndex, {
+        dispenseQty: String(nextVal),
+        currentQty: String(nextCounted),
+      });
+      return;
+    }
     scheduleSlotSync(machineId, slotIndex, {
       [field]: String(nextVal),
     });
@@ -1284,7 +1361,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                 </div>
                 <p className="text-[11px] text-slate-500 px-0.5">
                   {isSettlementTab
-                    ? '수량 정산: 입력 후 0.5초 뒤 자동 저장되며 기존 수량과의 변동분만 반영됩니다.'
+                    ? '수량 정산: 현장 실사 수량을 입력하면 배출수량이 자동 계산되며 0.5초 뒤 자동 저장됩니다.'
                     : '초기 세팅: 입력 후 0.5초 뒤 자동 저장 · 보관 재고 차감 · 일 수익금 원가 미차감'}
                 </p>
               </div>
@@ -1328,11 +1405,14 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                         slot,
                         dateProductName,
                         slotPar,
+                        effectivePar,
                         productNameVal,
                         autoPrice,
                         unitPriceStr,
                         unitPriceNum,
                         currentQtyStr,
+                        currentNum,
+                        defaultStartingStock,
                         replenishStr,
                         dispenseStr,
                         initialStr,
@@ -1350,6 +1430,9 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                         errorMsg,
                       } = item;
                       const parKey = getParDraftKey(selectedMachine.id, slot.slotIndex);
+                      const neededReplenishForPar =
+                        effectivePar > 0 ? Math.max(0, effectivePar - currentNum) : 0;
+                      const canMatchPar = effectivePar > 0 && currentNum < effectivePar;
 
                       return (
                         <div
@@ -1443,55 +1526,74 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
 
                           {isSettlementTab ? (
                             <div className="space-y-2">
-                              {/* 2행: [현재 수량: N개] | [보관재고: N개] */}
-                              <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white border border-slate-200/90 text-[11px] font-mono-num">
-                                <label
-                                  htmlFor={`quad-current-${selectedMachine.id}-${slot.slotIndex}`}
-                                  className="inline-flex items-center gap-1.5 cursor-pointer min-w-0"
-                                >
-                                  <span className="text-slate-700 font-sans font-semibold whitespace-nowrap">
-                                    현재 수량
+                              {/* 2행: [전일 잔여(고정)] | [보관재고] + [현장 실사 수량(입력)] */}
+                              <div className="px-2.5 py-2 rounded-lg bg-white border border-slate-200/90 space-y-1.5 text-[11px] font-mono-num">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-slate-600 font-sans">
+                                    전일 잔여{' '}
+                                    <strong className="font-mono-num text-slate-900">
+                                      {formatNumber(defaultStartingStock)}개
+                                    </strong>
                                   </span>
-                                  <input
-                                    id={`quad-current-${selectedMachine.id}-${slot.slotIndex}`}
-                                    type="number"
-                                    min={0}
-                                    value={currentQtyStr}
-                                    onFocus={(e) => e.target.select()}
-                                    onChange={(e) => {
-                                      const raw = e.target.value;
-                                      scheduleSlotSync(
-                                        selectedMachine.id,
-                                        slot.slotIndex,
-                                        { currentQty: raw },
-                                        { skipDebounce: raw.trim() === '' }
-                                      );
-                                    }}
-                                    onBlur={() =>
-                                      flushSlotSync(selectedMachine.id, slot.slotIndex)
-                                    }
-                                    onKeyDown={(e) => {
-                                      if (e.key === 'Enter') {
-                                        e.preventDefault();
-                                        e.currentTarget.blur();
+                                  <div className="text-right shrink-0">
+                                    <span className="text-slate-500 font-sans mr-1">보관재고</span>
+                                    <strong
+                                      className={
+                                        matchedInv && matchedInv.warehouseQty <= 0
+                                          ? 'text-rose-600'
+                                          : 'text-slate-800'
                                       }
-                                    }}
-                                    aria-label={`${slot.slotIndex}번 칸 현재 수량`}
-                                    className="w-14 px-1.5 py-0.5 text-center text-xs font-bold text-blue-700 bg-blue-50/40 border border-blue-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white"
-                                  />
-                                  <span className="text-slate-600">개</span>
-                                </label>
-                                <div className="text-right shrink-0">
-                                  <span className="text-slate-500 font-sans mr-1">보관재고</span>
-                                  <strong
-                                    className={
-                                      matchedInv && matchedInv.warehouseQty <= 0
-                                        ? 'text-rose-600'
-                                        : 'text-slate-800'
-                                    }
+                                    >
+                                      {matchedInv ? `${formatNumber(matchedInv.warehouseQty)}개` : '-'}
+                                    </strong>
+                                  </div>
+                                </div>
+                                <div className="pt-1.5 border-t border-slate-100 flex items-center justify-between gap-2">
+                                  <label
+                                    htmlFor={`quad-current-${selectedMachine.id}-${slot.slotIndex}`}
+                                    className="text-slate-700 font-sans font-semibold whitespace-nowrap cursor-pointer"
                                   >
-                                    {matchedInv ? `${formatNumber(matchedInv.warehouseQty)}개` : '-'}
-                                  </strong>
+                                    현장 실사 수량
+                                  </label>
+                                  <div className="inline-flex items-center gap-1 shrink-0">
+                                    <input
+                                      id={`quad-current-${selectedMachine.id}-${slot.slotIndex}`}
+                                      type="number"
+                                      min={0}
+                                      value={currentQtyStr}
+                                      onFocus={(e) => e.target.select()}
+                                      onChange={(e) => {
+                                        const raw = e.target.value;
+                                        if (raw.trim() === '') {
+                                          scheduleSlotSync(
+                                            selectedMachine.id,
+                                            slot.slotIndex,
+                                            { currentQty: raw },
+                                            { skipDebounce: true }
+                                          );
+                                          return;
+                                        }
+                                        const counted = Math.max(0, Math.round(Number(raw) || 0));
+                                        const nextDisp = Math.max(0, defaultStartingStock - counted);
+                                        scheduleSlotSync(selectedMachine.id, slot.slotIndex, {
+                                          currentQty: raw,
+                                          dispenseQty: String(nextDisp),
+                                        });
+                                      }}
+                                      onBlur={() =>
+                                        flushSlotSync(selectedMachine.id, slot.slotIndex)
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          e.currentTarget.blur();
+                                        }
+                                      }}
+                                      aria-label={`${slot.slotIndex}번 칸 현장 실사 수량`}
+                                      className="w-14 px-1.5 py-0.5 text-center text-xs font-bold text-blue-700 bg-blue-50/40 border border-blue-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white"
+                                    />
+                                    <span className="text-slate-600">개</span>
+                                  </div>
                                 </div>
                               </div>
 
@@ -1509,12 +1611,21 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                       onFocus={(e) => e.target.select()}
                                       onChange={(e) => {
                                         const raw = e.target.value;
-                                        scheduleSlotSync(
-                                          selectedMachine.id,
-                                          slot.slotIndex,
-                                          { dispenseQty: raw },
-                                          { skipDebounce: raw === '' }
-                                        );
+                                        if (raw.trim() === '') {
+                                          scheduleSlotSync(
+                                            selectedMachine.id,
+                                            slot.slotIndex,
+                                            { dispenseQty: raw },
+                                            { skipDebounce: true }
+                                          );
+                                          return;
+                                        }
+                                        const nextDisp = Math.max(0, Math.round(Number(raw) || 0));
+                                        const nextCounted = Math.max(0, defaultStartingStock - nextDisp);
+                                        scheduleSlotSync(selectedMachine.id, slot.slotIndex, {
+                                          dispenseQty: raw,
+                                          currentQty: String(nextCounted),
+                                        });
                                       }}
                                       onBlur={() =>
                                         flushSlotSync(selectedMachine.id, slot.slotIndex)
@@ -1542,7 +1653,8 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                             slot.slotIndex,
                                             'dispenseQty',
                                             dispNum,
-                                            preset
+                                            preset,
+                                            defaultStartingStock
                                           )
                                         }
                                         className="px-1.5 py-0.5 text-[10px] font-semibold font-mono-num text-rose-800 bg-white hover:bg-rose-100 border border-rose-200/80 rounded cursor-pointer"
@@ -1560,7 +1672,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                 </div>
                               </div>
 
-                              {/* 4행: [보충수량] + (+1, +5, +10) + 사입 단가·총합 */}
+                              {/* 4행: [보충수량] + (+1, +5, +10) + [세팅(N개) 맞추기] + 사입 단가·총합 */}
                               <div className="bg-amber-50/40 border border-amber-200/70 rounded-lg px-2.5 py-2 space-y-1.5">
                                 <div className="flex flex-wrap items-center justify-between gap-1.5">
                                   <div className="flex items-center gap-1.5">
@@ -1617,6 +1729,19 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                     ))}
                                   </div>
                                 </div>
+                                <button
+                                  type="button"
+                                  disabled={!canMatchPar}
+                                  onMouseDown={(e) => e.preventDefault()}
+                                  onClick={() => {
+                                    scheduleSlotSync(selectedMachine.id, slot.slotIndex, {
+                                      replenishQty: String(neededReplenishForPar),
+                                    });
+                                  }}
+                                  className="w-full py-1 px-2 text-[11px] font-semibold text-amber-900 bg-amber-100/80 hover:bg-amber-200/80 border border-amber-300/90 rounded-md transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                                >
+                                  세팅({formatNumber(effectivePar)}개) 맞추기
+                                </button>
                                 <div className="flex items-center justify-between text-[10px] font-mono-num text-slate-500">
                                   <span>사입 단가 {formatKRW(unitPriceNum)}</span>
                                   <strong className="text-amber-800">
@@ -1737,7 +1862,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                               {errorMsg
                                 ? errorMsg
                                 : dispenseExceeded
-                                  ? '배출수량이 현재 수량과 보충수량 합계를 초과했습니다.'
+                                  ? '배출수량이 전일 잔여와 보충수량 합계를 초과했습니다.'
                                   : `보관 재고(${formatNumber(matchedInv?.warehouseQty ?? 0)}개)가 부족합니다.`}
                             </p>
                           )}
@@ -1780,11 +1905,14 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                   const {
                     dateProductName,
                     slotPar,
+                    effectivePar,
                     productNameVal,
                     autoPrice,
                     unitPriceStr,
                     unitPriceNum,
                     currentQtyStr,
+                    currentNum,
+                    defaultStartingStock,
                     replenishStr,
                     dispenseStr,
                     initialStr,
@@ -1799,6 +1927,9 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                     errorMsg,
                   } = singleComputed;
                   const parKey = getParDraftKey(selectedMachine.id, selectedSlot.slotIndex);
+                  const neededReplenishForPar =
+                    effectivePar > 0 ? Math.max(0, effectivePar - currentNum) : 0;
+                  const canMatchPar = effectivePar > 0 && currentNum < effectivePar;
 
                   return (
                     <>
@@ -1891,56 +2022,74 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
 
                       {isSettlementTab ? (
                         <>
-                          {/* 2행: [현재 수량: N개] | [보관재고: N개] */}
-                          <div className="bg-slate-50 border border-slate-200/80 rounded-lg px-3 py-2 flex items-center justify-between gap-2 text-xs font-mono-num">
-                            <label
-                              htmlFor={`single-current-${selectedMachine.id}-${selectedSlot.slotIndex}`}
-                              className="inline-flex items-center gap-2 cursor-pointer"
-                            >
-                              <span className="text-slate-700 font-sans font-semibold whitespace-nowrap">
-                                현재 수량
+                          {/* 2행: [전일 잔여(고정)] | [보관재고] + [현장 실사 수량(입력)] */}
+                          <div className="bg-slate-50 border border-slate-200/80 rounded-lg px-3 py-2.5 space-y-2 text-xs font-mono-num">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-slate-600 font-sans">
+                                전일 잔여{' '}
+                                <strong className="text-sm font-mono-num text-slate-900">
+                                  {formatNumber(defaultStartingStock)}개
+                                </strong>
                               </span>
-                              <input
-                                id={`single-current-${selectedMachine.id}-${selectedSlot.slotIndex}`}
-                                type="number"
-                                min={0}
-                                value={currentQtyStr}
-                                onFocus={(e) => e.target.select()}
-                                onChange={(e) => {
-                                  const raw = e.target.value;
-                                  scheduleSlotSync(
-                                    selectedMachine.id,
-                                    selectedSlot.slotIndex,
-                                    { currentQty: raw },
-                                    { skipDebounce: raw.trim() === '' }
-                                  );
-                                }}
-                                onBlur={() =>
-                                  flushSlotSync(selectedMachine.id, selectedSlot.slotIndex)
-                                }
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') {
-                                    e.preventDefault();
-                                    e.currentTarget.blur();
-                                  }
-                                }}
-                                aria-label="현재 수량"
-                                className="w-[68px] px-2 py-1 text-center text-sm font-bold text-blue-700 bg-white border border-blue-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 shrink-0"
-                              />
-                              <span className="text-slate-600">개</span>
-                            </label>
-
-                            <div className="text-right shrink-0">
-                              <span className="text-slate-500 font-sans mr-1.5">보관재고</span>
-                              <strong
-                                className={`text-sm ${
-                                  matchedInv && matchedInv.warehouseQty <= 0
-                                    ? 'text-rose-600'
-                                    : 'text-slate-900'
-                                }`}
+                              <div className="text-right shrink-0">
+                                <span className="text-slate-500 font-sans mr-1.5">보관재고</span>
+                                <strong
+                                  className={`text-sm ${
+                                    matchedInv && matchedInv.warehouseQty <= 0
+                                      ? 'text-rose-600'
+                                      : 'text-slate-900'
+                                  }`}
+                                >
+                                  {matchedInv ? `${formatNumber(matchedInv.warehouseQty)}개` : '-'}
+                                </strong>
+                              </div>
+                            </div>
+                            <div className="pt-2 border-t border-slate-200/70 flex items-center justify-between gap-2">
+                              <label
+                                htmlFor={`single-current-${selectedMachine.id}-${selectedSlot.slotIndex}`}
+                                className="text-slate-700 font-sans font-semibold whitespace-nowrap cursor-pointer"
                               >
-                                {matchedInv ? `${formatNumber(matchedInv.warehouseQty)}개` : '-'}
-                              </strong>
+                                현장 실사 수량
+                              </label>
+                              <div className="inline-flex items-center gap-1.5 shrink-0">
+                                <input
+                                  id={`single-current-${selectedMachine.id}-${selectedSlot.slotIndex}`}
+                                  type="number"
+                                  min={0}
+                                  value={currentQtyStr}
+                                  onFocus={(e) => e.target.select()}
+                                  onChange={(e) => {
+                                    const raw = e.target.value;
+                                    if (raw.trim() === '') {
+                                      scheduleSlotSync(
+                                        selectedMachine.id,
+                                        selectedSlot.slotIndex,
+                                        { currentQty: raw },
+                                        { skipDebounce: true }
+                                      );
+                                      return;
+                                    }
+                                    const counted = Math.max(0, Math.round(Number(raw) || 0));
+                                    const nextDisp = Math.max(0, defaultStartingStock - counted);
+                                    scheduleSlotSync(selectedMachine.id, selectedSlot.slotIndex, {
+                                      currentQty: raw,
+                                      dispenseQty: String(nextDisp),
+                                    });
+                                  }}
+                                  onBlur={() =>
+                                    flushSlotSync(selectedMachine.id, selectedSlot.slotIndex)
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      e.currentTarget.blur();
+                                    }
+                                  }}
+                                  aria-label="현장 실사 수량"
+                                  className="w-[68px] px-2 py-1 text-center text-sm font-bold text-blue-700 bg-white border border-blue-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 shrink-0"
+                                />
+                                <span className="text-slate-600">개</span>
+                              </div>
                             </div>
                           </div>
 
@@ -1958,12 +2107,21 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                   onFocus={(e) => e.target.select()}
                                   onChange={(e) => {
                                     const raw = e.target.value;
-                                    scheduleSlotSync(
-                                      selectedMachine.id,
-                                      selectedSlot.slotIndex,
-                                      { dispenseQty: raw },
-                                      { skipDebounce: raw === '' }
-                                    );
+                                    if (raw.trim() === '') {
+                                      scheduleSlotSync(
+                                        selectedMachine.id,
+                                        selectedSlot.slotIndex,
+                                        { dispenseQty: raw },
+                                        { skipDebounce: true }
+                                      );
+                                      return;
+                                    }
+                                    const nextDisp = Math.max(0, Math.round(Number(raw) || 0));
+                                    const nextCounted = Math.max(0, defaultStartingStock - nextDisp);
+                                    scheduleSlotSync(selectedMachine.id, selectedSlot.slotIndex, {
+                                      dispenseQty: raw,
+                                      currentQty: String(nextCounted),
+                                    });
                                   }}
                                   onBlur={() =>
                                     flushSlotSync(selectedMachine.id, selectedSlot.slotIndex)
@@ -1990,7 +2148,8 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                           selectedSlot.slotIndex,
                                           'dispenseQty',
                                           dispNum,
-                                          preset
+                                          preset,
+                                          defaultStartingStock
                                         )
                                       }
                                       className="px-2 py-1 text-[11px] font-semibold font-mono-num text-rose-800 bg-white hover:bg-rose-100 border border-rose-200/80 rounded cursor-pointer"
@@ -2012,10 +2171,10 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                             </div>
                           </div>
 
-                          {/* 4행: [보충수량] + (+1, +5, +10) + 사입 단가·총합 */}
+                          {/* 4행: [보충수량] + (+1, +5, +10) + [세팅(N개) 맞추기] + 사입 단가·총합 */}
                           <div className="bg-amber-50/40 border border-amber-200/70 rounded-lg px-3 py-2.5 space-y-1.5">
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex items-center gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
                                 <label className="text-xs font-semibold text-amber-900 w-14 shrink-0">
                                   보충수량
                                 </label>
@@ -2067,6 +2226,19 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                     </button>
                                   ))}
                                 </div>
+                                <button
+                                  type="button"
+                                  disabled={!canMatchPar}
+                                  onMouseDown={(e) => e.preventDefault()}
+                                  onClick={() => {
+                                    scheduleSlotSync(selectedMachine.id, selectedSlot.slotIndex, {
+                                      replenishQty: String(neededReplenishForPar),
+                                    });
+                                  }}
+                                  className="px-2.5 py-1 text-[11px] font-semibold text-amber-900 bg-amber-100/80 hover:bg-amber-200/80 border border-amber-300/90 rounded-md transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                                >
+                                  세팅({formatNumber(effectivePar)}개) 맞추기
+                                </button>
                               </div>
                               <div className="text-right font-mono-num text-xs ml-auto">
                                 <span className="text-slate-500">
@@ -2102,7 +2274,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                 ? errorMsg
                                 : warehouseInsufficient && matchedInv
                                   ? `보관 재고(${formatNumber(matchedInv.warehouseQty)}개)가 부족하여 보충할 수 없습니다.`
-                                  : '배출수량이 현재 수량과 보충수량 합계보다 많아 반영할 수 없습니다.'}
+                                  : '배출수량이 전일 잔여와 보충수량 합계보다 많아 반영할 수 없습니다.'}
                             </p>
                           )}
                         </>
