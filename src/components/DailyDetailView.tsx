@@ -41,6 +41,11 @@ import {
   type ParsedRevenueExcelResult,
 } from '../utils/revenueExcelParser';
 import { ImeTextInput } from './ImeTextInput';
+import {
+  LockerMinimap,
+  type LockerMinimapSlotItem,
+  type LockerZoneFilter,
+} from './LockerMinimap';
 
 const DAILY_MACHINE_TYPE_LABELS: Record<MachineType, string> = {
   single: '1종',
@@ -63,6 +68,7 @@ interface SlotDraft {
   replenishQty?: string;
   dispenseQty?: string;
   initialQty?: string;
+  parLevel?: string;
 }
 
 interface DailyDetailViewProps {
@@ -143,6 +149,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
   const [selectedMachineId, setSelectedMachineId] = useState<number>(firstActiveMachineId);
   const [selectedSlotIndex, setSelectedSlotIndex] = useState<number>(1);
   const [panelTab, setPanelTab] = useState<'settlement' | 'initial'>('settlement');
+  const [lockerZoneFilter, setLockerZoneFilter] = useState<LockerZoneFilter>('all');
 
   const summary = computeDaySummary(dateStr, state);
   const record = state.dailyRecords[dateStr];
@@ -400,7 +407,8 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       currentDraft.unitPrice !== undefined ||
       currentDraft.replenishQty !== undefined ||
       currentDraft.dispenseQty !== undefined ||
-      currentDraft.initialQty !== undefined;
+      currentDraft.initialQty !== undefined ||
+      currentDraft.parLevel !== undefined;
 
     if (!hasValidCurrentQty && !hasOtherChanges) {
       setSlotDrafts((prev) => {
@@ -518,6 +526,9 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       ...(currentDraft.initialQty !== undefined
         ? { initialQty: Math.max(0, Math.round(Number(currentDraft.initialQty) || 0)) }
         : {}),
+      ...(currentDraft.parLevel !== undefined
+        ? { parLevel: Math.max(0, Math.round(Number(currentDraft.parLevel) || 0)) }
+        : {}),
     };
 
     const result = ctx.onSyncSlotDailyEntry(ctx.dateStr, payload);
@@ -618,6 +629,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       return;
     }
     setSelectedMachineId(m.id);
+    setLockerZoneFilter('all');
     const targetSlot =
       m.slots.length > 0 ? m.slots.find((s) => isSlotFilled(m.id, s)) ?? m.slots[0] : undefined;
     setSelectedSlotIndex(targetSlot?.slotIndex ?? 1);
@@ -654,9 +666,9 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
   };
 
   const isQuadMachine = selectedMachine?.type === 'quad';
+  const isLockerMachine = selectedMachine?.type === 'locker';
   const isBaselineMachine = isBaselineTargetMachineType(selectedMachine?.type);
-  const showSlotDropdown =
-    selectedMachine?.type === 'rotating' || selectedMachine?.type === 'locker';
+  const showSlotDropdown = selectedMachine?.type === 'rotating';
 
   const resolveSlotValues = (machineId: number, slot: MachineSlot) => {
     const scopeKey = getSlotScopeKey(machineId, slot.slotIndex);
@@ -853,6 +865,58 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       }
     );
   }, [quadSlotsComputed]);
+
+  const lockerSlotsMeta = useMemo<LockerMinimapSlotItem[]>(() => {
+    if (!isLockerMachine || !selectedMachine) return [];
+    const byIndex = new Map<number, MachineSlot>();
+    for (const s of selectedMachine.slots) {
+      byIndex.set(s.slotIndex, s);
+    }
+    return Array.from({ length: 40 }, (_, i) => {
+      const slotIdx = i + 1;
+      const slot = byIndex.get(slotIdx);
+      if (!slot) {
+        return {
+          slotIndex: slotIdx,
+          productName: '',
+          qty: 0,
+          isSettledToday: false,
+        };
+      }
+      const computed = resolveSlotValues(selectedMachine.id, slot);
+      const hasDraft = Boolean(
+        slotDrafts[computed.scopeKey] &&
+          (slotDrafts[computed.scopeKey].currentQty !== undefined ||
+            slotDrafts[computed.scopeKey].replenishQty !== undefined ||
+            slotDrafts[computed.scopeKey].dispenseQty !== undefined ||
+            slotDrafts[computed.scopeKey].initialQty !== undefined)
+      );
+      const displayQty = Math.max(0, hasDraft ? computed.expectedRemaining : computed.slotStock);
+      const isSettledToday =
+        computed.saved.initialQty > 0 ||
+        computed.saved.supplyQty > 0 ||
+        computed.saved.dispenseQty > 0 ||
+        computed.saved.auditNet !== 0;
+      return {
+        slotIndex: slotIdx,
+        productName: computed.cleanName,
+        qty: displayQty,
+        isSettledToday,
+      };
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    isLockerMachine,
+    selectedMachine,
+    slotDrafts,
+    parDrafts,
+    dayLogsBySlotProduct,
+    branchSlotStockMap,
+    inventoryProducts,
+    state,
+    dateStr,
+    storeScopeKey,
+  ]);
 
   const handleQuickStep = (
     machineId: number,
@@ -1396,52 +1460,54 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
             </div>
 
             <div className="mt-4 space-y-3.5">
-              {/* [수량 정산] -> [초기 세팅] Tab Toggle */}
-              <div className="space-y-1.5">
-                <div
-                  className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-lg"
-                  role="tablist"
-                  aria-label="재고 입력 유형 선택"
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={isSettlementTab}
-                    onClick={() => {
-                      flushAllPendingSlotSyncs();
-                      setPanelTab('settlement');
-                    }}
-                    className={`py-2 px-3 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
-                      isSettlementTab
-                        ? 'bg-slate-900 text-white shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
+              {/* [수량 정산] -> [초기 세팅] Tab Toggle (Non-locker machines; Locker embeds tabs inside selected-slot card) */}
+              {!isLockerMachine && (
+                <div className="space-y-1.5">
+                  <div
+                    className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-lg"
+                    role="tablist"
+                    aria-label="재고 입력 유형 선택"
                   >
-                    수량 정산
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={!isSettlementTab}
-                    onClick={() => {
-                      flushAllPendingSlotSyncs();
-                      setPanelTab('initial');
-                    }}
-                    className={`py-2 px-3 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
-                      !isSettlementTab
-                        ? 'bg-blue-600 text-white shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    초기 세팅
-                  </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={isSettlementTab}
+                      onClick={() => {
+                        flushAllPendingSlotSyncs();
+                        setPanelTab('settlement');
+                      }}
+                      className={`py-2 px-3 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                        isSettlementTab
+                          ? 'bg-slate-900 text-white shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      수량 정산
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={!isSettlementTab}
+                      onClick={() => {
+                        flushAllPendingSlotSyncs();
+                        setPanelTab('initial');
+                      }}
+                      className={`py-2 px-3 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                        !isSettlementTab
+                          ? 'bg-blue-600 text-white shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      초기 세팅
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-slate-500 px-0.5">
+                    {isSettlementTab
+                      ? '수량 정산: 현장 실사 수량을 입력하면 배출수량이 자동 계산되며 0.5초 뒤 자동 저장됩니다.'
+                      : '초기 세팅: 입력 후 0.5초 뒤 자동 저장 · 보관 재고 차감 · 일 수익금 원가 미차감'}
+                  </p>
                 </div>
-                <p className="text-[11px] text-slate-500 px-0.5">
-                  {isSettlementTab
-                    ? '수량 정산: 현장 실사 수량을 입력하면 배출수량이 자동 계산되며 0.5초 뒤 자동 저장됩니다.'
-                    : '초기 세팅: 입력 후 0.5초 뒤 자동 저장 · 보관 재고 차감 · 일 수익금 원가 미차감'}
-                </p>
-              </div>
+              )}
 
               {/* Slot Selector: Only visible for 회전판 (rotating) and 관물대 (locker) */}
               {showSlotDropdown && selectedMachine && (
@@ -1975,6 +2041,735 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                     </div>
                   )}
                 </>
+              ) : isLockerMachine && selectedMachine && selectedSlot && singleComputed ? (
+                (() => {
+                  const {
+                    scopeKey,
+                    saved,
+                    dateProductName,
+                    slotPar,
+                    productNameVal,
+                    cleanName,
+                    autoPrice,
+                    unitPriceStr,
+                    unitPriceNum,
+                    currentQtyStr,
+                    currentNum,
+                    defaultStartingStock,
+                    replenishStr,
+                    dispenseStr,
+                    initialStr,
+                    repNum,
+                    dispNum,
+                    initNum,
+                    slotStock,
+                    expectedRemaining,
+                    matchedInv,
+                    warehouseInsufficient,
+                    dispenseExceeded,
+                    errorMsg,
+                  } = singleComputed;
+
+                  const parKey = getParDraftKey(selectedMachine.id, selectedSlot.slotIndex);
+                  const activeDraft = slotDrafts[scopeKey];
+                  const isPendingSync = Boolean(
+                    activeDraft && Object.keys(activeDraft).length > 0
+                  );
+                  const hasProductOrStock =
+                    Boolean(dateProductName.trim()) ||
+                    Boolean(cleanName) ||
+                    slotStock > 0;
+                  const canDispenseOne =
+                    Boolean(cleanName) && (defaultStartingStock > 0 || repNum > 0);
+                  const canDispenseAndReplenish =
+                    Boolean(cleanName) && (defaultStartingStock > 0 || repNum > 0);
+                  const canFillToOne = Boolean(cleanName) && currentNum < 1;
+
+                  const lockerInitialDisplay =
+                    activeDraft?.initialQty !== undefined
+                      ? activeDraft.initialQty
+                      : saved.initialQty > 0
+                        ? String(saved.initialQty)
+                        : '1';
+                  const lockerInitialNum = Math.max(
+                    0,
+                    Math.round(Number(lockerInitialDisplay) || 0)
+                  );
+                  const lockerParDisplay =
+                    parDrafts[parKey] !== undefined
+                      ? parDrafts[parKey]
+                      : activeDraft?.parLevel !== undefined
+                        ? activeDraft.parLevel
+                        : slotPar > 0
+                          ? String(slotPar)
+                          : '1';
+
+                  const handleLockerProductNameInput = (val: string) => {
+                    const matchedPrice = lookupProductUnitPrice(val, state);
+                    if (
+                      !isSettlementTab &&
+                      saved.initialQty === 0 &&
+                      slotStock === 0 &&
+                      val.trim() !== ''
+                    ) {
+                      scheduleSlotSync(selectedMachine.id, selectedSlot.slotIndex, {
+                        productName: val,
+                        initialQty:
+                          activeDraft?.initialQty !== undefined
+                            ? activeDraft.initialQty
+                            : '1',
+                        parLevel:
+                          activeDraft?.parLevel !== undefined
+                            ? activeDraft.parLevel
+                            : '1',
+                        ...(matchedPrice !== null
+                          ? { unitPrice: String(matchedPrice) }
+                          : {}),
+                      });
+                      return;
+                    }
+                    handleSlotProductNameChange(
+                      selectedMachine.id,
+                      selectedSlot.slotIndex,
+                      val
+                    );
+                  };
+
+                  const handleLockerNewProductSupply = () => {
+                    if (slotStock > 0) {
+                      openRecallModal(
+                        selectedMachine.id,
+                        formatMachineLabel(selectedMachine),
+                        selectedSlot
+                      );
+                      return;
+                    }
+                    if (hasProductOrStock) {
+                      clearSlotTimersAndDraft(
+                        selectedMachine.id,
+                        selectedSlot.slotIndex
+                      );
+                      onRecallSlotToWarehouse(
+                        dateStr,
+                        selectedMachine.id,
+                        selectedSlot.slotIndex,
+                        0
+                      );
+                    }
+                  };
+
+                  return (
+                    <div className="space-y-3.5">
+                      <LockerMinimap
+                        slots={lockerSlotsMeta}
+                        selectedSlotIndex={selectedSlot.slotIndex}
+                        zoneFilter={lockerZoneFilter}
+                        onZoneFilterChange={setLockerZoneFilter}
+                        onSelectSlot={handleSlotSelectChange}
+                      />
+
+                      {/* Dedicated 1-Slot-1-Product Settlement / Initial Setup Card */}
+                      <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                        {/* Card Header: Slot Number · Product Name + Tabs */}
+                        <div className="px-3.5 py-2.5 bg-slate-50/90 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-sm font-bold text-slate-900 whitespace-nowrap">
+                              {selectedSlot.slotIndex}번 칸
+                            </span>
+                            <span className="text-slate-300" aria-hidden="true">
+                              ·
+                            </span>
+                            <span
+                              className={`text-xs font-medium truncate ${
+                                cleanName ? 'text-slate-700' : 'text-slate-400'
+                              }`}
+                            >
+                              {cleanName || '비어 있음'}
+                            </span>
+                          </div>
+
+                          <div
+                            className="inline-flex items-center gap-1 p-0.5 bg-slate-200/75 rounded-lg shrink-0"
+                            role="tablist"
+                            aria-label="관물대 칸 정산 유형 선택"
+                          >
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={isSettlementTab}
+                              onClick={() => {
+                                flushAllPendingSlotSyncs();
+                                setPanelTab('settlement');
+                              }}
+                              className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                                isSettlementTab
+                                  ? 'bg-slate-900 text-white shadow-xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              수량 정산
+                            </button>
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={!isSettlementTab}
+                              onClick={() => {
+                                flushAllPendingSlotSyncs();
+                                setPanelTab('initial');
+                              }}
+                              className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                                !isSettlementTab
+                                  ? 'bg-blue-600 text-white shadow-xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              초기 세팅
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="p-3.5 space-y-3">
+                          {/* Product Name Input */}
+                          <div className="space-y-1">
+                            <label className="block text-[11px] font-medium text-slate-600">
+                              제품명
+                            </label>
+                            <ImeTextInput
+                              value={productNameVal}
+                              onChangeValue={handleLockerProductNameInput}
+                              onBlurCommit={() =>
+                                flushSlotSync(selectedMachine.id, selectedSlot.slotIndex)
+                              }
+                              suggestions={knownProducts}
+                              placeholder="제품명 입력 (예: 산리오 피규어)"
+                              required
+                              ariaLabel={`${selectedSlot.slotIndex}번 칸 제품명`}
+                              className="w-full px-3 py-1.5 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                            />
+                          </div>
+
+                          {isSettlementTab ? (
+                            <>
+                              {/* Top Info Row: [전일 잔여] | [보관재고] | [현장 실사 수량] */}
+                              <div className="grid grid-cols-3 gap-2 bg-slate-50 border border-slate-200/80 rounded-lg px-3 py-2 text-xs items-center">
+                                <div>
+                                  <span className="block text-[11px] text-slate-500">
+                                    전일 잔여
+                                  </span>
+                                  <strong className="font-mono-num text-sm text-slate-900">
+                                    {formatNumber(defaultStartingStock)}개
+                                  </strong>
+                                </div>
+                                <div className="text-center border-x border-slate-200/80 px-1">
+                                  <span className="block text-[11px] text-slate-500">
+                                    보관재고
+                                  </span>
+                                  <strong
+                                    className={`font-mono-num text-sm ${
+                                      matchedInv && matchedInv.warehouseQty <= 0
+                                        ? 'text-rose-600'
+                                        : 'text-slate-900'
+                                    }`}
+                                  >
+                                    {matchedInv
+                                      ? `${formatNumber(matchedInv.warehouseQty)}개`
+                                      : '-'}
+                                  </strong>
+                                </div>
+                                <div className="flex flex-col items-end">
+                                  <label
+                                    htmlFor={`locker-current-${selectedMachine.id}-${selectedSlot.slotIndex}`}
+                                    className="text-[11px] font-semibold text-blue-800 whitespace-nowrap"
+                                  >
+                                    현장 실사 수량
+                                  </label>
+                                  <div className="inline-flex items-center gap-1 mt-0.5">
+                                    <input
+                                      id={`locker-current-${selectedMachine.id}-${selectedSlot.slotIndex}`}
+                                      type="number"
+                                      min={0}
+                                      value={currentQtyStr}
+                                      onFocus={(e) => e.target.select()}
+                                      onChange={(e) => {
+                                        const raw = e.target.value;
+                                        if (raw.trim() === '') {
+                                          scheduleSlotSync(
+                                            selectedMachine.id,
+                                            selectedSlot.slotIndex,
+                                            { currentQty: raw },
+                                            { skipDebounce: true }
+                                          );
+                                          return;
+                                        }
+                                        const counted = Math.max(
+                                          0,
+                                          Math.round(Number(raw) || 0)
+                                        );
+                                        const nextDisp = Math.max(
+                                          0,
+                                          defaultStartingStock - counted
+                                        );
+                                        scheduleSlotSync(
+                                          selectedMachine.id,
+                                          selectedSlot.slotIndex,
+                                          {
+                                            currentQty: raw,
+                                            dispenseQty: String(nextDisp),
+                                          }
+                                        );
+                                      }}
+                                      onBlur={() =>
+                                        flushSlotSync(
+                                          selectedMachine.id,
+                                          selectedSlot.slotIndex
+                                        )
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          e.currentTarget.blur();
+                                        }
+                                      }}
+                                      aria-label="관물대 현장 실사 수량"
+                                      className="w-14 px-1.5 py-0.5 text-center text-sm font-bold font-mono-num text-blue-700 bg-white border border-blue-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                    />
+                                    <span className="text-slate-600 text-[11px]">개</span>
+                                  </div>
+                                </div>
+                              </div>
+
+                              {/* 4 One-Click Quick Action Buttons */}
+                              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={!canDispenseOne}
+                                  onClick={() => {
+                                    scheduleSlotSync(
+                                      selectedMachine.id,
+                                      selectedSlot.slotIndex,
+                                      {
+                                        currentQty: '0',
+                                        dispenseQty: '1',
+                                        replenishQty: '0',
+                                      }
+                                    );
+                                  }}
+                                  className="px-2 py-2 rounded-lg text-[11px] font-semibold leading-tight text-center text-rose-800 bg-rose-50 hover:bg-rose-100 border border-rose-200 transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                                >
+                                  배출
+                                  <span className="block text-[10px] font-medium text-rose-600 mt-0.5">
+                                    (1개 빠짐)
+                                  </span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  disabled={!canDispenseAndReplenish}
+                                  onClick={() => {
+                                    scheduleSlotSync(
+                                      selectedMachine.id,
+                                      selectedSlot.slotIndex,
+                                      {
+                                        currentQty: '0',
+                                        dispenseQty: '1',
+                                        replenishQty: '1',
+                                      }
+                                    );
+                                  }}
+                                  className="px-2 py-2 rounded-lg text-[11px] font-semibold leading-tight text-center text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                                >
+                                  배출 후
+                                  <span className="block text-[10px] font-medium text-blue-600 mt-0.5">
+                                    동일제품 보충
+                                  </span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  disabled={!canFillToOne}
+                                  onClick={() => {
+                                    scheduleSlotSync(
+                                      selectedMachine.id,
+                                      selectedSlot.slotIndex,
+                                      {
+                                        replenishQty: String(Math.max(0, 1 - currentNum)),
+                                      }
+                                    );
+                                  }}
+                                  className="px-2 py-2 rounded-lg text-[11px] font-semibold leading-tight text-center text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                                >
+                                  세팅(1개)
+                                  <span className="block text-[10px] font-medium text-amber-700 mt-0.5">
+                                    맞추기
+                                  </span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  disabled={!hasProductOrStock}
+                                  onClick={handleLockerNewProductSupply}
+                                  className="px-2 py-2 rounded-lg text-[11px] font-semibold leading-tight text-center text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                                >
+                                  <span className="inline-flex items-center justify-center gap-1">
+                                    <PackagePlus className="w-3 h-3 shrink-0" />
+                                    <span>새제품 공급</span>
+                                  </span>
+                                  <span className="block text-[10px] font-medium text-teal-600 mt-0.5">
+                                    {slotStock > 0 ? '회수 후 비우기' : '빈 칸 리셋'}
+                                  </span>
+                                </button>
+                              </div>
+
+                              {/* Secondary Manual Inputs (0 or 1, no +5/+10 buttons) */}
+                              <div className="grid grid-cols-2 gap-2">
+                                <div className="flex items-center justify-between gap-2 bg-rose-50/40 border border-rose-200/70 rounded-lg px-2.5 py-2">
+                                  <div className="min-w-0">
+                                    <label
+                                      htmlFor={`locker-dispense-${selectedMachine.id}-${selectedSlot.slotIndex}`}
+                                      className="block text-xs font-semibold text-rose-900"
+                                    >
+                                      배출수량
+                                    </label>
+                                    <span className="text-[10px] font-mono-num text-rose-700/80">
+                                      {formatKRW(dispNum * unitPriceNum)}
+                                    </span>
+                                  </div>
+                                  <input
+                                    id={`locker-dispense-${selectedMachine.id}-${selectedSlot.slotIndex}`}
+                                    type="number"
+                                    min={0}
+                                    value={dispenseStr}
+                                    onFocus={(e) => e.target.select()}
+                                    onChange={(e) => {
+                                      const raw = e.target.value;
+                                      if (raw.trim() === '') {
+                                        scheduleSlotSync(
+                                          selectedMachine.id,
+                                          selectedSlot.slotIndex,
+                                          { dispenseQty: raw },
+                                          { skipDebounce: true }
+                                        );
+                                        return;
+                                      }
+                                      const nextDisp = Math.max(
+                                        0,
+                                        Math.round(Number(raw) || 0)
+                                      );
+                                      const nextCounted = Math.max(
+                                        0,
+                                        defaultStartingStock - nextDisp
+                                      );
+                                      scheduleSlotSync(
+                                        selectedMachine.id,
+                                        selectedSlot.slotIndex,
+                                        {
+                                          dispenseQty: raw,
+                                          currentQty: String(nextCounted),
+                                        }
+                                      );
+                                    }}
+                                    onBlur={() =>
+                                      flushSlotSync(
+                                        selectedMachine.id,
+                                        selectedSlot.slotIndex
+                                      )
+                                    }
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        e.currentTarget.blur();
+                                      }
+                                    }}
+                                    placeholder="0"
+                                    aria-label="배출수량"
+                                    className="w-14 px-2 py-1 text-center text-sm font-mono-num font-semibold bg-white border border-rose-200 rounded-md focus:outline-none focus:ring-2 focus:ring-rose-600 shrink-0"
+                                  />
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2 bg-amber-50/40 border border-amber-200/70 rounded-lg px-2.5 py-2">
+                                  <div className="min-w-0">
+                                    <label
+                                      htmlFor={`locker-replenish-${selectedMachine.id}-${selectedSlot.slotIndex}`}
+                                      className="block text-xs font-semibold text-amber-900"
+                                    >
+                                      보충수량
+                                    </label>
+                                    <span className="text-[10px] font-mono-num text-amber-700/80">
+                                      {formatKRW(repNum * unitPriceNum)}
+                                    </span>
+                                  </div>
+                                  <input
+                                    id={`locker-replenish-${selectedMachine.id}-${selectedSlot.slotIndex}`}
+                                    type="number"
+                                    min={0}
+                                    value={replenishStr}
+                                    onFocus={(e) => e.target.select()}
+                                    onChange={(e) => {
+                                      const raw = e.target.value;
+                                      scheduleSlotSync(
+                                        selectedMachine.id,
+                                        selectedSlot.slotIndex,
+                                        { replenishQty: raw },
+                                        { skipDebounce: raw === '' }
+                                      );
+                                    }}
+                                    onBlur={() =>
+                                      flushSlotSync(
+                                        selectedMachine.id,
+                                        selectedSlot.slotIndex
+                                      )
+                                    }
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        e.currentTarget.blur();
+                                      }
+                                    }}
+                                    placeholder="0"
+                                    aria-label="보충수량"
+                                    className="w-14 px-2 py-1 text-center text-sm font-mono-num font-semibold bg-white border border-amber-200 rounded-md focus:outline-none focus:ring-2 focus:ring-amber-600 shrink-0"
+                                  />
+                                </div>
+                              </div>
+
+                              {/* Bottom Summary Row */}
+                              <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200/80 rounded-lg px-3 py-2 text-xs">
+                                <span className="text-slate-700 font-medium">
+                                  반영 후 기계수량:{' '}
+                                  <strong
+                                    className={`font-mono-num text-sm ${
+                                      expectedRemaining < 0
+                                        ? 'text-rose-600'
+                                        : expectedRemaining === 0
+                                          ? 'text-slate-500'
+                                          : 'text-emerald-700'
+                                    }`}
+                                  >
+                                    {formatNumber(expectedRemaining)}개
+                                  </strong>
+                                </span>
+                                <span
+                                  className={`text-[11px] font-medium ${
+                                    errorMsg
+                                      ? 'text-rose-600'
+                                      : isPendingSync
+                                        ? 'text-amber-700'
+                                        : 'text-emerald-700'
+                                  }`}
+                                >
+                                  {errorMsg
+                                    ? '저장 오류 확인 필요'
+                                    : isPendingSync
+                                      ? '0.5초 후 자동 저장 중...'
+                                      : '실시간 자동 저장됨 (0.5초)'}
+                                </span>
+                              </div>
+
+                              {(errorMsg || warehouseInsufficient || dispenseExceeded) && (
+                                <p className="text-xs font-medium text-rose-600 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+                                  {errorMsg
+                                    ? errorMsg
+                                    : warehouseInsufficient && matchedInv
+                                      ? `보관 재고(${formatNumber(matchedInv.warehouseQty)}개)가 부족하여 보충할 수 없습니다.`
+                                      : '배출수량이 전일 잔여와 보충수량 합계보다 많아 반영할 수 없습니다.'}
+                                </p>
+                              )}
+                            </>
+                          ) : (
+                            <>
+                              {/* Locker Initial Setup Tab (default 1 / 1) */}
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] text-slate-500">
+                                  관물대 기본값: 초기 세팅 1개 · 세팅갯수 1개
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={!hasProductOrStock}
+                                  onClick={handleLockerNewProductSupply}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-md transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                                >
+                                  <PackagePlus className="w-3.5 h-3.5" />
+                                  <span>새제품 공급</span>
+                                </button>
+                              </div>
+
+                              <div className="grid grid-cols-3 gap-2 items-end bg-blue-50/40 border border-blue-200/70 rounded-lg px-3 py-2.5">
+                                <div>
+                                  <label
+                                    htmlFor={`locker-init-${selectedMachine.id}-${selectedSlot.slotIndex}`}
+                                    className="block text-[11px] font-medium text-slate-700 mb-1 whitespace-nowrap"
+                                  >
+                                    초기 세팅 수량
+                                  </label>
+                                  <input
+                                    id={`locker-init-${selectedMachine.id}-${selectedSlot.slotIndex}`}
+                                    type="number"
+                                    min={0}
+                                    value={lockerInitialDisplay}
+                                    onFocus={(e) => e.target.select()}
+                                    onChange={(e) => {
+                                      const raw = e.target.value;
+                                      scheduleSlotSync(
+                                        selectedMachine.id,
+                                        selectedSlot.slotIndex,
+                                        { initialQty: raw },
+                                        { skipDebounce: raw === '' }
+                                      );
+                                    }}
+                                    onBlur={() =>
+                                      flushSlotSync(
+                                        selectedMachine.id,
+                                        selectedSlot.slotIndex
+                                      )
+                                    }
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        e.currentTarget.blur();
+                                      }
+                                    }}
+                                    className="w-full px-2 py-1.5 text-center text-sm font-mono-num bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                  />
+                                </div>
+
+                                <div>
+                                  <label
+                                    htmlFor={`locker-par-${selectedMachine.id}-${selectedSlot.slotIndex}`}
+                                    className="block text-[11px] font-medium text-slate-700 mb-1 whitespace-nowrap"
+                                  >
+                                    세팅갯수
+                                  </label>
+                                  <input
+                                    id={`locker-par-${selectedMachine.id}-${selectedSlot.slotIndex}`}
+                                    type="number"
+                                    min={0}
+                                    value={lockerParDisplay}
+                                    onFocus={(e) => e.target.select()}
+                                    onChange={(e) =>
+                                      handleParInputChange(
+                                        selectedMachine.id,
+                                        selectedSlot.slotIndex,
+                                        e.target.value
+                                      )
+                                    }
+                                    onBlur={() =>
+                                      flushParSync(
+                                        selectedMachine.id,
+                                        selectedSlot.slotIndex
+                                      )
+                                    }
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        e.currentTarget.blur();
+                                      }
+                                    }}
+                                    className="w-full px-2 py-1.5 text-center text-sm font-mono-num bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                  />
+                                </div>
+
+                                <div>
+                                  <label
+                                    htmlFor={`locker-price-${selectedMachine.id}-${selectedSlot.slotIndex}`}
+                                    className="block text-[11px] font-medium text-slate-700 mb-1 whitespace-nowrap truncate"
+                                  >
+                                    사입 단가{autoPrice !== null ? '(자동)' : ''}
+                                  </label>
+                                  <input
+                                    id={`locker-price-${selectedMachine.id}-${selectedSlot.slotIndex}`}
+                                    type="number"
+                                    min={0}
+                                    step={100}
+                                    value={unitPriceStr}
+                                    onFocus={(e) => e.target.select()}
+                                    onChange={(e) => {
+                                      const raw = e.target.value;
+                                      scheduleSlotSync(
+                                        selectedMachine.id,
+                                        selectedSlot.slotIndex,
+                                        { unitPrice: raw },
+                                        { skipDebounce: raw === '' }
+                                      );
+                                    }}
+                                    onBlur={() =>
+                                      flushSlotSync(
+                                        selectedMachine.id,
+                                        selectedSlot.slotIndex
+                                      )
+                                    }
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        e.currentTarget.blur();
+                                      }
+                                    }}
+                                    placeholder={autoPrice !== null ? String(autoPrice) : '0'}
+                                    className="w-full px-2 py-1.5 text-right text-sm font-mono-num bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                  />
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200/80 rounded-lg px-3 py-2 text-xs font-mono-num">
+                                <span className="text-slate-600 font-sans">
+                                  초기 세팅 총합{' '}
+                                  <strong className="font-mono-num text-blue-700">
+                                    {formatKRW(
+                                      (saved.initialQty > 0 ||
+                                      activeDraft?.initialQty !== undefined
+                                        ? initNum
+                                        : lockerInitialNum) * unitPriceNum
+                                    )}
+                                  </strong>
+                                </span>
+                                <span className="text-slate-600 font-sans">
+                                  반영 후 기계수량:{' '}
+                                  <strong className="font-mono-num text-blue-700">
+                                    {formatNumber(
+                                      saved.initialQty > 0 ||
+                                        activeDraft?.initialQty !== undefined
+                                        ? expectedRemaining
+                                        : defaultStartingStock +
+                                            lockerInitialNum -
+                                            dispNum +
+                                            repNum
+                                    )}
+                                    개
+                                  </strong>
+                                </span>
+                              </div>
+
+                              <div className="flex justify-end text-[11px]">
+                                <span
+                                  className={`font-medium ${
+                                    errorMsg
+                                      ? 'text-rose-600'
+                                      : isPendingSync
+                                        ? 'text-amber-700'
+                                        : 'text-emerald-700'
+                                  }`}
+                                >
+                                  {errorMsg
+                                    ? '저장 오류 확인 필요'
+                                    : isPendingSync
+                                      ? '0.5초 후 자동 저장 중...'
+                                      : '실시간 자동 저장됨 (0.5초)'}
+                                </span>
+                              </div>
+
+                              {(errorMsg || warehouseInsufficient) && (
+                                <p className="text-xs font-medium text-rose-600 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+                                  {errorMsg
+                                    ? errorMsg
+                                    : `보관 재고(${formatNumber(matchedInv?.warehouseQty ?? 0)}개)가 부족하여 투입할 수 없습니다.`}
+                                </p>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()
               ) : (
                 selectedMachine &&
                 selectedSlot &&
