@@ -532,6 +532,42 @@ export default function App() {
     }
   };
 
+  const handleBulkUpdateMachineRevenues = (
+    dateStr: string,
+    revenuesByMachineId: Record<number, number>
+  ) => {
+    const storeId = activeStoreIdRef.current;
+    let updatedRecord: DailyRecord | null = null;
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        const existing = branch.dailyRecords[dateStr] ?? {
+          date: dateStr,
+          machineRevenues: {},
+          supplyLogs: [],
+        };
+        updatedRecord = {
+          ...existing,
+          machineRevenues: {
+            ...existing.machineRevenues,
+            ...revenuesByMachineId,
+          },
+        };
+        return {
+          ...branch,
+          dailyRecords: {
+            ...branch.dailyRecords,
+            [dateStr]: updatedRecord,
+          },
+        };
+      })
+    );
+
+    if (user && updatedRecord) {
+      syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
+    }
+  };
+
   const handleAddSupplyLog = (dateStr: string, item: Omit<SupplyLogItem, 'id'>) => {
     const storeId = activeStoreIdRef.current;
     const isDispense = item.type === 'dispense';
@@ -3160,6 +3196,7 @@ export default function App() {
             onBackToDiary={() => setActiveTab('diary')}
             onSelectDate={handleSelectDate}
             onUpdateMachineRevenue={handleUpdateMachineRevenue}
+            onBulkUpdateMachineRevenues={handleBulkUpdateMachineRevenues}
             onChangeMachineType={handleChangeMachineType}
             onUpdateSlotParLevel={handleUpdateSlotParLevel}
             onSyncSlotDailyEntry={handleSyncSlotDailyEntry}

@@ -8,6 +8,8 @@ import {
   RotateCcw,
   AlertTriangle,
   PackagePlus,
+  FileSpreadsheet,
+  X,
 } from 'lucide-react';
 import type {
   AppState,
@@ -34,6 +36,10 @@ import {
   normalizeProductName,
   resolveSlotHistoryForDate,
 } from '../utils/calculations';
+import {
+  parseTerminalRevenueExcel,
+  type ParsedRevenueExcelResult,
+} from '../utils/revenueExcelParser';
 import { ImeTextInput } from './ImeTextInput';
 
 const DAILY_MACHINE_TYPE_LABELS: Record<MachineType, string> = {
@@ -65,6 +71,10 @@ interface DailyDetailViewProps {
   onBackToDiary: () => void;
   onSelectDate: (nextDate: string) => void;
   onUpdateMachineRevenue: (dateStr: string, machineId: number, amount: number) => void;
+  onBulkUpdateMachineRevenues: (
+    dateStr: string,
+    revenuesByMachineId: Record<number, number>
+  ) => void;
   onChangeMachineType: (machineId: number, newType: MachineType) => void;
   onUpdateSlotParLevel: (
     machineId: number,
@@ -91,6 +101,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
   onBackToDiary,
   onSelectDate,
   onUpdateMachineRevenue,
+  onBulkUpdateMachineRevenues,
   onChangeMachineType,
   onUpdateSlotParLevel,
   onSyncSlotDailyEntry,
@@ -102,6 +113,11 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
 }) => {
   const [showInactive, setShowInactive] = useState(false);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const revenueExcelInputRef = useRef<HTMLInputElement | null>(null);
+  const [revenueImportPreview, setRevenueImportPreview] =
+    useState<ParsedRevenueExcelResult | null>(null);
+  const [revenueImportError, setRevenueImportError] = useState<string | null>(null);
+  const [revenueImportLoading, setRevenueImportLoading] = useState(false);
   const [recallModal, setRecallModal] = useState<{
     machineId: number;
     machineLabel: string;
@@ -1081,7 +1097,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
               </p>
             </div>
 
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2 sm:gap-3">
               <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer select-none">
                 <input
                   type="checkbox"
@@ -1091,6 +1107,50 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                 />
                 <span>미사용 기계 포함</span>
               </label>
+
+              <input
+                ref={revenueExcelInputRef}
+                type="file"
+                accept=".xlsx,.xls,.csv"
+                className="hidden"
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (!file) return;
+                  setRevenueImportError(null);
+                  setRevenueImportLoading(true);
+                  try {
+                    const parsed = await parseTerminalRevenueExcel(file, {
+                      targetDateStr: dateStr,
+                      currentStoreName: activeBranch.name || state.storeName,
+                      machines: state.machines,
+                      existingRevenues: machineRevenues,
+                    });
+                    setRevenueImportPreview(parsed);
+                  } catch (err) {
+                    setRevenueImportError(
+                      err instanceof Error
+                        ? err.message
+                        : '매출 엑셀 파일을 읽는 중 오류가 발생했습니다.'
+                    );
+                  } finally {
+                    setRevenueImportLoading(false);
+                  }
+                }}
+              />
+
+              <button
+                type="button"
+                disabled={revenueImportLoading}
+                onClick={() => {
+                  setRevenueImportError(null);
+                  revenueExcelInputRef.current?.click();
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                <span>{revenueImportLoading ? '불러오는 중...' : '매출 엑셀 불러오기'}</span>
+              </button>
 
               <button
                 type="button"
@@ -1103,6 +1163,23 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
               </button>
             </div>
           </div>
+
+          {revenueImportError && (
+            <div className="px-5 py-2.5 bg-rose-50 border-b border-rose-200 flex items-center justify-between gap-2 text-xs text-rose-700">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600" />
+                <span>{revenueImportError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRevenueImportError(null)}
+                aria-label="오류 안내 닫기"
+                className="p-0.5 text-rose-500 hover:text-rose-700 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
@@ -2728,6 +2805,191 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
           </div>
         );
       })()}
+
+      {/* Terminal Revenue Excel Import Preview & Verification Modal */}
+      {revenueImportPreview && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="revenue-excel-modal-title"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl shadow-xl max-w-2xl w-full p-5 space-y-4 max-h-[90vh] flex flex-col">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center justify-center shrink-0">
+                  <FileSpreadsheet className="w-4 h-4 text-emerald-700" />
+                </div>
+                <div>
+                  <h3
+                    id="revenue-excel-modal-title"
+                    className="text-sm font-bold text-slate-900"
+                  >
+                    매출 엑셀 불러오기 확인
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5 break-all">
+                    파일: {revenueImportPreview.fileName}
+                    {revenueImportPreview.excelStoreDisplay && (
+                      <> · 조회매장: {revenueImportPreview.excelStoreDisplay}</>
+                    )}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRevenueImportPreview(null)}
+                aria-label="닫기"
+                className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {(revenueImportPreview.dateMismatch ||
+              revenueImportPreview.storeMismatch ||
+              !revenueImportPreview.excelDateDisplay) && (
+              <div className="space-y-2">
+                {revenueImportPreview.dateMismatch && (
+                  <div className="flex items-start gap-2.5 p-3 rounded-lg bg-rose-50 border border-rose-300 text-xs text-rose-800">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <div>
+                      <strong className="font-bold">조회일자 불일치 경고:</strong> 엑셀 조회일자(
+                      <span className="font-mono-num font-semibold">
+                        {revenueImportPreview.excelDateDisplay}
+                      </span>
+                      )가 현재 화면 날짜(
+                      <span className="font-mono-num font-semibold">{dateStr}</span>
+                      )와 다릅니다. 잘못된 날짜에 매출이 입력될 수 있으니 확인 후 적용하세요.
+                    </div>
+                  </div>
+                )}
+
+                {revenueImportPreview.storeMismatch && (
+                  <div className="flex items-start gap-2.5 p-3 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-900">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <div>
+                      <strong className="font-bold">조회매장 불일치 경고:</strong> 엑셀 조회매장(
+                      <span className="font-semibold">
+                        {revenueImportPreview.excelStoreDisplay}
+                      </span>
+                      )이 현재 선택된 매장(
+                      <span className="font-semibold">
+                        {activeBranch.name || state.storeName}
+                      </span>
+                      )과 다릅니다.
+                    </div>
+                  </div>
+                )}
+
+                {!revenueImportPreview.excelDateDisplay && (
+                  <div className="flex items-start gap-2.5 p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <span>
+                      엑셀 상단에서 조회일자 정보를 찾지 못했습니다. 현재 선택한 날짜(
+                      <strong className="font-mono-num">{dateStr}</strong>)의 정산 파일인지 확인해주세요.
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 bg-slate-50 border border-slate-200 rounded-lg p-3.5 text-xs">
+              <div>
+                <span className="text-slate-500 block">엑셀 조회일자</span>
+                <strong
+                  className={`font-mono-num text-sm mt-0.5 block ${
+                    revenueImportPreview.dateMismatch ? 'text-rose-700' : 'text-slate-900'
+                  }`}
+                >
+                  {revenueImportPreview.excelDateDisplay || '미확인'}
+                </strong>
+              </div>
+              <div>
+                <span className="text-slate-500 block">추출된 총 매칭 건수</span>
+                <strong className="font-mono-num text-sm text-slate-900 mt-0.5 block">
+                  {formatNumber(revenueImportPreview.matchedEntries.length)}건
+                  {revenueImportPreview.ignoredCount > 0 && (
+                    <span className="text-[11px] font-normal text-slate-500 ml-1">
+                      (미등록 {formatNumber(revenueImportPreview.ignoredCount)}건 제외)
+                    </span>
+                  )}
+                </strong>
+              </div>
+              <div>
+                <span className="text-slate-500 block">엑셀 총 매출 합계</span>
+                <strong className="font-mono-num text-sm text-blue-700 mt-0.5 block">
+                  {formatKRW(revenueImportPreview.matchedTotalRevenue)}
+                </strong>
+              </div>
+            </div>
+
+            <div className="border border-slate-200 rounded-lg overflow-hidden flex-1 min-h-0 flex flex-col">
+              <div className="overflow-y-auto max-h-64">
+                <table className="w-full text-xs">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 sticky top-0">
+                    <tr>
+                      <th className="py-2 px-3 text-left font-medium">매칭 기계</th>
+                      <th className="py-2 px-3 text-left font-medium">단말기명</th>
+                      <th className="py-2 px-3 text-right font-medium">기존 매출</th>
+                      <th className="py-2 px-3 text-right font-medium">적용 매출</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {revenueImportPreview.matchedEntries.map((entry) => (
+                      <tr key={entry.machineId} className="hover:bg-slate-50/70">
+                        <td className="py-2 px-3 font-medium text-slate-900 whitespace-nowrap">
+                          {entry.machineLabel}
+                          {!entry.active && (
+                            <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">
+                              미사용
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-slate-600">{entry.terminalName}</td>
+                        <td className="py-2 px-3 text-right font-mono-num text-slate-400">
+                          {entry.previousAmount > 0 ? formatKRW(entry.previousAmount) : '-'}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono-num font-semibold text-slate-900">
+                          {formatKRW(entry.amount)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <span className="text-[11px] text-slate-500">
+                적용 시 <strong className="font-mono-num text-slate-700">{dateStr}</strong> 매출에 반영되며 자동 저장됩니다.
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setRevenueImportPreview(null)}
+                  className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+                >
+                  취소
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextMap: Record<number, number> = {};
+                    for (const entry of revenueImportPreview.matchedEntries) {
+                      nextMap[entry.machineId] = entry.amount;
+                    }
+                    onBulkUpdateMachineRevenues(dateStr, nextMap);
+                    setRevenueImportPreview(null);
+                  }}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors cursor-pointer"
+                >
+                  적용
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
