@@ -194,6 +194,7 @@ export interface SlotDailyAutoSyncPayload {
   slotIndex: number;
   productName: string;
   unitPrice: number;
+  currentQty?: number;
   initialQty?: number;
   replenishQty?: number;
   dispenseQty?: number;

@@ -49,11 +49,14 @@ import type {
   SupplyLogItem,
 } from './types';
 import {
+  AUDIT_LOG_MEMO_PREFIX,
   computeBranchSlotStockMap,
   computeInventorySummaries,
   getAllStores,
   getSlotLiveMetrics,
+  getSlotStockFromLogs,
   getTodayStr,
+  isAuditAdjustmentLog,
   lookupProductUnitPrice,
   normalizeAppState,
   normalizeProductName,
@@ -988,7 +991,7 @@ export default function App() {
       const isActiveCycleLog = (l: SupplyLogItem, idx: number) => {
         if (!isMatchingSlot(l) || idx <= lastCycleResetIdx) return false;
         if (l.type === 'recall' || l.type === 'return') return false;
-        if (!oldSlotName && (slot.quantity || 0) === 0 && resolvedNameKey) {
+        if (!oldSlotName && resolvedNameKey) {
           return normalizeProductName(l.productName).toLowerCase() === resolvedNameKey;
         }
         return true;
@@ -997,13 +1000,27 @@ export default function App() {
       let prevInitialQty = 0;
       let prevSupplyQty = 0;
       let prevDispenseQty = 0;
+      let prevAuditInitQty = 0;
+      let prevAuditDispenseQty = 0;
       let existingInitialId: string | undefined;
       let existingSupplyId: string | undefined;
       let existingDispenseId: string | undefined;
+      let existingAuditInitId: string | undefined;
+      let existingAuditDispenseId: string | undefined;
 
       logs.forEach((l, idx) => {
         if (!isActiveCycleLog(l, idx)) return;
         const qty = Math.max(0, Math.round(Number(l.quantity) || 0));
+        if (isAuditAdjustmentLog(l)) {
+          if (l.type === 'dispense') {
+            prevAuditDispenseQty += qty;
+            if (!existingAuditDispenseId) existingAuditDispenseId = l.id;
+          } else {
+            prevAuditInitQty += qty;
+            if (!existingAuditInitId) existingAuditInitId = l.id;
+          }
+          return;
+        }
         if (l.type === 'initial') {
           prevInitialQty += qty;
           if (!existingInitialId) existingInitialId = l.id;
@@ -1033,6 +1050,29 @@ export default function App() {
       const deltaSupply = targetSupply - prevSupplyQty;
       const deltaDispense = targetDispense - prevDispenseQty;
 
+      const prevLogMap = computeBranchSlotStockMap(branch);
+      const prevProductBalance = resolvedName
+        ? getSlotStockFromLogs(prevLogMap, payload.machineId, payload.slotIndex, resolvedName)
+        : 0;
+      const prevAuditNet = prevAuditInitQty - prevAuditDispenseQty;
+      const currentStartingWithAudit = Math.max(
+        0,
+        prevProductBalance - prevSupplyQty + prevDispenseQty
+      );
+      const preAuditStartingStock = Math.max(
+        0,
+        currentStartingWithAudit - prevAuditNet + deltaInitial
+      );
+
+      const targetAuditNet =
+        payload.currentQty !== undefined
+          ? Math.max(0, Math.round(Number(payload.currentQty) || 0)) - preAuditStartingStock
+          : prevAuditNet;
+      const targetAuditInit = targetAuditNet > 0 ? targetAuditNet : 0;
+      const targetAuditDispense = targetAuditNet < 0 ? -targetAuditNet : 0;
+      const deltaAuditInit = targetAuditInit - prevAuditInitQty;
+      const deltaAuditDispense = targetAuditDispense - prevAuditDispenseQty;
+
       const autoPrice = resolvedName ? lookupProductUnitPrice(resolvedName, prev) : null;
       const resolvedUnitPrice =
         payload.unitPrice > 0
@@ -1048,16 +1088,21 @@ export default function App() {
       const nameChanged = nextCleanName !== oldSlotName;
       const priceChanged = resolvedUnitPrice !== slot.unitPrice;
       const parChanged = nextParLevel !== slot.parLevel;
+      const slotQtyOutOfSync = prevProductBalance !== (slot.quantity || 0);
       const hasQtyChange =
-        deltaInitial !== 0 || deltaSupply !== 0 || deltaDispense !== 0;
+        deltaInitial !== 0 ||
+        deltaSupply !== 0 ||
+        deltaDispense !== 0 ||
+        deltaAuditInit !== 0 ||
+        deltaAuditDispense !== 0;
 
-      if (!hasQtyChange && !nameChanged && !priceChanged && !parChanged) {
+      if (!hasQtyChange && !nameChanged && !priceChanged && !parChanged && !slotQtyOutOfSync) {
         return prev;
       }
 
       // Guard warehouse stock on positive delta (or product switch with active warehouse deductions)
-      const totalOutflowAfter = targetInitial + targetSupply;
-      const netWarehouseDelta = deltaInitial + deltaSupply;
+      const totalOutflowAfter = targetInitial + targetSupply + targetAuditInit;
+      const netWarehouseDelta = deltaInitial + deltaSupply + deltaAuditInit;
       const { products } = computeInventorySummaries(prev);
       const inv = resolvedName
         ? products.find((p) => p.productName.toLowerCase() === resolvedName.toLowerCase())
@@ -1075,19 +1120,13 @@ export default function App() {
       }
 
       const metrics = getSlotLiveMetrics(slot, dateStr);
-      const prevLogMap = computeBranchSlotStockMap(branch);
-      const slotKey = `${payload.machineId}::${payload.slotIndex}`;
-      const prevSlotLog = prevLogMap.get(slotKey);
-      const useLogStock = Boolean(prevSlotLog) || targetInitial > 0;
-      const baseStock = useLogStock ? prevSlotLog?.balance ?? 0 : metrics.machineStock;
-
-      const stockAfterSupply = baseStock + deltaInitial + deltaSupply;
-      if (stockAfterSupply < 0) {
-        blockedError = '이미 배출된 수량보다 초기·보충 수량을 적게 줄일 수 없습니다.';
-        return prev;
-      }
-      if (deltaDispense > 0 && deltaDispense > stockAfterSupply) {
-        blockedError = `배출수량이 현재 잔여 재고(${stockAfterSupply.toLocaleString('ko-KR')}개)보다 많아 반영할 수 없습니다.`;
+      const effectiveStarting =
+        payload.currentQty !== undefined
+          ? Math.max(0, Math.round(Number(payload.currentQty) || 0))
+          : Math.max(0, currentStartingWithAudit + deltaInitial);
+      const stockAfterSupply = effectiveStarting + targetSupply;
+      if (targetDispense > stockAfterSupply) {
+        blockedError = `배출수량이 현재 수량과 보충수량 합계(${stockAfterSupply.toLocaleString('ko-KR')}개)보다 많아 반영할 수 없습니다.`;
         return prev;
       }
 
@@ -1107,6 +1146,19 @@ export default function App() {
           unitPrice: resolvedUnitPrice,
           totalAmount: targetInitial * resolvedUnitPrice,
           type: 'initial',
+        });
+      }
+      if (targetAuditInit > 0) {
+        rebuiltSlotLogs.push({
+          id: existingAuditInitId || `adj-init-${ts}-${payload.slotIndex}`,
+          machineId: payload.machineId,
+          slotIndex: payload.slotIndex,
+          productName: logProductName,
+          quantity: targetAuditInit,
+          unitPrice: resolvedUnitPrice,
+          totalAmount: targetAuditInit * resolvedUnitPrice,
+          type: 'initial',
+          memo: AUDIT_LOG_MEMO_PREFIX,
         });
       }
       if (targetSupply > 0) {
@@ -1133,6 +1185,19 @@ export default function App() {
           type: 'dispense',
         });
       }
+      if (targetAuditDispense > 0) {
+        rebuiltSlotLogs.push({
+          id: existingAuditDispenseId || `adj-disp-${ts}-${payload.slotIndex}`,
+          machineId: payload.machineId,
+          slotIndex: payload.slotIndex,
+          productName: logProductName,
+          quantity: targetAuditDispense,
+          unitPrice: resolvedUnitPrice,
+          totalAmount: targetAuditDispense * resolvedUnitPrice,
+          type: 'dispense',
+          memo: AUDIT_LOG_MEMO_PREFIX,
+        });
+      }
 
       const nextRecordCandidate: DailyRecord = {
         ...existingRecord,
@@ -1141,7 +1206,11 @@ export default function App() {
 
       const logsChanged =
         hasQtyChange ||
-        ((targetInitial > 0 || targetSupply > 0 || targetDispense > 0) &&
+        ((targetInitial > 0 ||
+          targetSupply > 0 ||
+          targetDispense > 0 ||
+          targetAuditInit > 0 ||
+          targetAuditDispense > 0) &&
           (nameChanged || priceChanged));
 
       if (logsChanged) {
@@ -1155,10 +1224,15 @@ export default function App() {
         ...branch,
         dailyRecords: nextBranchRecords,
       });
-      const nextLogBalance = nextLogMap.get(slotKey)?.balance ?? 0;
-      const nextMachineStock = useLogStock
-        ? Math.max(0, nextLogBalance)
-        : Math.max(0, stockAfterSupply - deltaDispense);
+      const nextMachineStock = resolvedName
+        ? getSlotStockFromLogs(
+            nextLogMap,
+            payload.machineId,
+            payload.slotIndex,
+            resolvedName
+          )
+        : 0;
+      const totalDispenseDelta = deltaDispense + deltaAuditDispense;
 
       didMutate = true;
 
@@ -1167,8 +1241,8 @@ export default function App() {
           if (m.id !== payload.machineId) return m;
           const nextSlots = m.slots.map((s) => {
             if (s.slotIndex !== payload.slotIndex) return s;
-            if (deltaDispense !== 0) {
-              const nextDatePicked = Math.max(0, metrics.todayPicked + deltaDispense);
+            if (totalDispenseDelta !== 0) {
+              const nextDatePicked = Math.max(0, metrics.todayPicked + totalDispenseDelta);
               const baseHistory = {
                 ...(s.pickedHistory ??
                   (s.pickedDate && s.todayPicked ? { [s.pickedDate]: s.todayPicked } : {})),
@@ -1186,7 +1260,7 @@ export default function App() {
                 parLevel: nextParLevel,
                 salePrice: metrics.salePrice,
                 todayPicked: nextDatePicked,
-                totalPicked: Math.max(nextDatePicked, metrics.totalPicked + deltaDispense),
+                totalPicked: Math.max(nextDatePicked, metrics.totalPicked + totalDispenseDelta),
                 pickedDate: nextDatePicked > 0 ? dateStr : s.pickedDate || '',
                 pickedHistory: baseHistory,
               };
@@ -1799,11 +1873,9 @@ export default function App() {
         const nextMachines = branch.machines.map((m) => {
           let machineChanged = false;
           const nextSlots = m.slots.map((s) => {
-            const slotKey = `${m.id}::${s.slotIndex}`;
-            const entry = slotStockMap.get(slotKey);
             const expectedQty = !s.productName.trim()
               ? 0
-              : Math.max(0, entry?.balance ?? 0);
+              : getSlotStockFromLogs(slotStockMap, m.id, s.slotIndex, s.productName);
             if (expectedQty === (s.quantity || 0)) {
               return s;
             }

@@ -12,6 +12,7 @@ import type {
   ReplenishmentAlert,
   StoreBranch,
   StoreMachineStockSummary,
+  SupplyLogItem,
 } from '../types.ts';
 
 export const MACHINE_TYPE_LABELS: Record<MachineType, string> = {
@@ -586,17 +587,25 @@ export function computeAllTimeCashflow(state: AppState) {
   };
 }
 
+export const AUDIT_LOG_MEMO_PREFIX = '현재 수량 실사';
+
+export function isAuditAdjustmentLog(log: Pick<SupplyLogItem, 'memo'>): boolean {
+  return Boolean(log.memo && log.memo.startsWith(AUDIT_LOG_MEMO_PREFIX));
+}
+
 export interface BranchSlotStockState {
   balance: number;
   activeProductKey: string;
   activeProductName: string;
   activeUnitPrice: number;
   resetOccurred: boolean;
+  byProduct: Record<string, number>;
 }
 
 /**
  * Deterministically reconstructs each machine slot's remaining stock from
- * chronological dailyRecords logs (initial + supply - dispense - return/recall).
+ * chronological dailyRecords logs (initial + supply - dispense - return/recall),
+ * tracking per-product balances so stale/other-product counts never bleed into a slot.
  */
 export function computeBranchSlotStockMap(
   branch: StoreBranch
@@ -620,16 +629,22 @@ export function computeBranchSlotStockMap(
         activeProductName: '',
         activeUnitPrice: 0,
         resetOccurred: false,
+        byProduct: {},
       };
 
       if (log.type === 'recall') {
-        // [새제품 공급] clears the slot and recalls items to warehouse
+        if (nameKey) entry.byProduct[nameKey] = 0;
+        if (entry.activeProductKey) entry.byProduct[entry.activeProductKey] = 0;
         entry.balance = 0;
         entry.activeProductKey = '';
         entry.activeProductName = '';
         entry.activeUnitPrice = 0;
         entry.resetOccurred = true;
       } else if (log.type === 'return') {
+        const prodKey = nameKey || entry.activeProductKey;
+        if (prodKey) {
+          entry.byProduct[prodKey] = Math.max(0, (entry.byProduct[prodKey] ?? 0) - qty);
+        }
         entry.balance = Math.max(0, entry.balance - qty);
         entry.resetOccurred = true;
         if (entry.balance <= 0) {
@@ -639,11 +654,18 @@ export function computeBranchSlotStockMap(
           entry.activeUnitPrice = 0;
         }
       } else if (log.type === 'dispense') {
+        const prodKey = nameKey || entry.activeProductKey;
+        if (prodKey) {
+          entry.byProduct[prodKey] = Math.max(0, (entry.byProduct[prodKey] ?? 0) - qty);
+        }
         entry.balance = Math.max(0, entry.balance - qty);
       } else {
         // 'initial' | 'supply' | undefined
-        if (
-          (entry.resetOccurred && nameKey && nameKey !== entry.activeProductKey) ||
+        const prodKey = nameKey || entry.activeProductKey;
+        if (prodKey) {
+          entry.byProduct[prodKey] = Math.max(0, (entry.byProduct[prodKey] ?? 0) + qty);
+          entry.balance = entry.byProduct[prodKey];
+        } else if (
           (entry.resetOccurred && entry.balance <= 0)
         ) {
           entry.balance = qty;
@@ -665,6 +687,26 @@ export function computeBranchSlotStockMap(
   }
 
   return slotMap;
+}
+
+/**
+ * Single source of truth for a slot's current machine stock, matching the exact
+ * log-based calculation used by [제품별 보관 재고 · 기계 투입 재고 현황].
+ */
+export function getSlotStockFromLogs(
+  slotMap: Map<string, BranchSlotStockState>,
+  machineId: number,
+  slotIndex: number,
+  productName: string
+): number {
+  const cleanKey = normalizeProductName(productName).toLowerCase();
+  if (!cleanKey) return 0;
+  const entry = slotMap.get(`${machineId}::${slotIndex}`);
+  if (!entry) return 0;
+  if (Object.prototype.hasOwnProperty.call(entry.byProduct, cleanKey)) {
+    return Math.max(0, entry.byProduct[cleanKey] ?? 0);
+  }
+  return 0;
 }
 
 /**
