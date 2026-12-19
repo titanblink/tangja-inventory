@@ -458,6 +458,106 @@ export function computeMachineStockTotals(machine: MachineConfig): {
   return { totalQty, totalAmount, filledSlots };
 }
 
+export interface MachineDaySupplyTotals {
+  replenishQty: number;
+  replenishAmount: number;
+  initialQty: number;
+  initialAmount: number;
+}
+
+/**
+ * Aggregates a day's supplyLogs per machine using per-slot chronological net initial
+ * calculation so same-slot [회수](recall) offsets that slot's [초기](initial) down to 0
+ * without affecting other slots or unrelated replenishment logs.
+ */
+export function computeDaySupplyByMachine(
+  supplyLogs: SupplyLogItem[]
+): Map<number, MachineDaySupplyTotals> {
+  const slotInitMap = new Map<
+    string,
+    { machineId: number; qty: number; amount: number }
+  >();
+  const machineSupplyMap = new Map<
+    number,
+    { replenishQty: number; replenishAmount: number }
+  >();
+
+  for (const log of supplyLogs || []) {
+    if (log.type === 'dispense') continue;
+    const qty = Math.max(0, Math.round(Number(log.quantity) || 0));
+    const unitPrice = Math.max(0, Math.round(Number(log.unitPrice) || 0));
+    const rawAmount = Number(log.totalAmount) || 0;
+    const slotKey = `${log.machineId}::${log.slotIndex}`;
+
+    if (log.type === 'initial') {
+      const prev = slotInitMap.get(slotKey) ?? {
+        machineId: log.machineId,
+        qty: 0,
+        amount: 0,
+      };
+      slotInitMap.set(slotKey, {
+        machineId: log.machineId,
+        qty: prev.qty + qty,
+        amount: prev.amount + rawAmount,
+      });
+    } else if (log.type === 'recall') {
+      const prev = slotInitMap.get(slotKey);
+      if (prev && prev.qty > 0) {
+        const nextQty = Math.max(0, prev.qty - qty);
+        const recallAmt = rawAmount > 0 ? rawAmount : qty * unitPrice;
+        const deductAmt =
+          nextQty === 0
+            ? prev.amount
+            : Math.min(
+                prev.amount,
+                recallAmt > 0 ? recallAmt : Math.round(prev.amount * (qty / prev.qty))
+              );
+        slotInitMap.set(slotKey, {
+          machineId: log.machineId,
+          qty: nextQty,
+          amount: Math.max(0, prev.amount - deductAmt),
+        });
+      }
+    } else {
+      const sign = log.type === 'return' ? -1 : 1;
+      const prev = machineSupplyMap.get(log.machineId) ?? {
+        replenishQty: 0,
+        replenishAmount: 0,
+      };
+      machineSupplyMap.set(log.machineId, {
+        replenishQty: prev.replenishQty + sign * qty,
+        replenishAmount: prev.replenishAmount + sign * rawAmount,
+      });
+    }
+  }
+
+  const result = new Map<number, MachineDaySupplyTotals>();
+  for (const [machineId, sup] of machineSupplyMap.entries()) {
+    result.set(machineId, {
+      replenishQty: sup.replenishQty,
+      replenishAmount: sup.replenishAmount,
+      initialQty: 0,
+      initialAmount: 0,
+    });
+  }
+  for (const slot of slotInitMap.values()) {
+    if (slot.qty <= 0 && slot.amount <= 0) continue;
+    const prev = result.get(slot.machineId) ?? {
+      replenishQty: 0,
+      replenishAmount: 0,
+      initialQty: 0,
+      initialAmount: 0,
+    };
+    result.set(slot.machineId, {
+      ...prev,
+      initialQty: prev.initialQty + slot.qty,
+      initialAmount: prev.initialAmount + slot.amount,
+    });
+  }
+
+  return result;
+}
+
 export function computeDaySummary(date: string, state: AppState): DaySummary {
   const record: DailyRecord | undefined = state.dailyRecords[date];
   let revenue = 0;
@@ -470,16 +570,12 @@ export function computeDaySummary(date: string, state: AppState): DaySummary {
     for (const val of Object.values(record.machineRevenues)) {
       revenue += Number(val) || 0;
     }
-    for (const log of record.supplyLogs) {
-      if (log.type === 'dispense' || log.type === 'recall') continue;
-      if (log.type === 'initial') {
-        initialAmount += Number(log.totalAmount) || 0;
-        initialCount += Number(log.quantity) || 0;
-      } else {
-        const sign = log.type === 'return' ? -1 : 1;
-        supplyAmount += sign * (Number(log.totalAmount) || 0);
-        supplyCount += sign * (Number(log.quantity) || 0);
-      }
+    const byMachine = computeDaySupplyByMachine(record.supplyLogs);
+    for (const totals of byMachine.values()) {
+      supplyAmount += totals.replenishAmount;
+      supplyCount += totals.replenishQty;
+      initialAmount += totals.initialAmount;
+      initialCount += totals.initialQty;
     }
   }
 
@@ -571,14 +667,10 @@ export function computeAllTimeCashflow(state: AppState) {
     for (const val of Object.values(rec.machineRevenues || {})) {
       totalRevenue += Number(val) || 0;
     }
-    for (const log of rec.supplyLogs || []) {
-      if (log.type === 'dispense' || log.type === 'recall') continue;
-      if (log.type === 'initial') {
-        totalInitialAmount += Number(log.totalAmount) || 0;
-      } else {
-        const sign = log.type === 'return' ? -1 : 1;
-        totalReplenishCost += sign * (Number(log.totalAmount) || 0);
-      }
+    const byMachine = computeDaySupplyByMachine(rec.supplyLogs || []);
+    for (const totals of byMachine.values()) {
+      totalInitialAmount += totals.initialAmount;
+      totalReplenishCost += totals.replenishAmount;
     }
   }
 

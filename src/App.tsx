@@ -1460,7 +1460,20 @@ export default function App() {
       const logProductName =
         resolvedName || `${payload.machineId}번(${payload.slotIndex}칸) 제품`;
       const ts = Date.now();
-      const keptLogs = logs.filter((l, idx) => !isActiveCycleLog(l, idx));
+      const isZeroInitialCleanupTarget = (l: SupplyLogItem, idx: number) =>
+        payload.initialQty !== undefined &&
+        targetInitial === 0 &&
+        !isNewInitialProductSwitch &&
+        isMatchingSlot(l) &&
+        idx > lastCycleResetIdx &&
+        l.type === 'initial' &&
+        !isAuditAdjustmentLog(l);
+      const removedExtraZeroInitialLogs = logs.some(
+        (l, idx) => !isActiveCycleLog(l, idx) && isZeroInitialCleanupTarget(l, idx)
+      );
+      const keptLogs = logs.filter(
+        (l, idx) => !isActiveCycleLog(l, idx) && !isZeroInitialCleanupTarget(l, idx)
+      );
       const rebuiltSlotLogs: SupplyLogItem[] = [];
 
       if (targetInitial > 0) {
@@ -1626,6 +1639,7 @@ export default function App() {
 
       const logsChanged =
         hasQtyChange ||
+        removedExtraZeroInitialLogs ||
         ((targetInitial > 0 ||
           targetSupply > 0 ||
           targetDispense > 0 ||

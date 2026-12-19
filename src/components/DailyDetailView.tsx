@@ -21,6 +21,7 @@ import type {
 import {
   computeBranchSlotStockMap,
   computeDaySummary,
+  computeDaySupplyByMachine,
   computeInventorySummaries,
   formatKRW,
   formatMachineLabel,
@@ -1165,41 +1166,10 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     });
   };
 
-  const supplyByMachine = useMemo(() => {
-    const map = new Map<
-      number,
-      {
-        replenishQty: number;
-        replenishAmount: number;
-        initialQty: number;
-        initialAmount: number;
-      }
-    >();
-    for (const log of supplyLogs) {
-      if (log.type === 'dispense' || log.type === 'recall') continue;
-      const prev = map.get(log.machineId) ?? {
-        replenishQty: 0,
-        replenishAmount: 0,
-        initialQty: 0,
-        initialAmount: 0,
-      };
-      if (log.type === 'initial') {
-        map.set(log.machineId, {
-          ...prev,
-          initialQty: prev.initialQty + (Number(log.quantity) || 0),
-          initialAmount: prev.initialAmount + (Number(log.totalAmount) || 0),
-        });
-      } else {
-        const sign = log.type === 'return' ? -1 : 1;
-        map.set(log.machineId, {
-          ...prev,
-          replenishQty: prev.replenishQty + sign * (Number(log.quantity) || 0),
-          replenishAmount: prev.replenishAmount + sign * (Number(log.totalAmount) || 0),
-        });
-      }
-    }
-    return map;
-  }, [supplyLogs]);
+  const supplyByMachine = useMemo(
+    () => computeDaySupplyByMachine(supplyLogs),
+    [supplyLogs]
+  );
 
   const dispensedByMachine = useMemo(() => {
     const map = new Map<number, number>();
@@ -2103,7 +2073,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                         selectedMachine.id,
                                         slot.slotIndex,
                                         { initialQty: raw },
-                                        { skipDebounce: raw === '' }
+                                        { skipDebounce: raw === '' || raw === '0' }
                                       );
                                     }}
                                     onBlur={() =>
@@ -2788,7 +2758,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                         selectedMachine.id,
                                         selectedSlot.slotIndex,
                                         { initialQty: raw },
-                                        { skipDebounce: raw === '' }
+                                        { skipDebounce: raw === '' || raw === '0' }
                                       );
                                     }}
                                     onBlur={() =>
@@ -3328,7 +3298,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                       selectedMachine.id,
                                       selectedSlot.slotIndex,
                                       { initialQty: raw },
-                                      { skipDebounce: raw === '' }
+                                      { skipDebounce: raw === '' || raw === '0' }
                                     );
                                   }}
                                   onBlur={() =>
