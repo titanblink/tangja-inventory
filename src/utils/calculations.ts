@@ -465,6 +465,145 @@ export interface MachineDaySupplyTotals {
   initialAmount: number;
 }
 
+export interface MachineDayActiveCycleTotals {
+  initialQty: number;
+  initialAmount: number;
+  replenishQty: number;
+  replenishAmount: number;
+  dispenseQty: number;
+}
+
+/**
+ * Sorts a day's supply logs chronologically by numeric `createdAt` timestamp when present,
+ * falling back to original array insertion order as tie-breaker for legacy logs.
+ */
+export function sortSupplyLogsChronologically(
+  supplyLogs: SupplyLogItem[]
+): SupplyLogItem[] {
+  return (supplyLogs || [])
+    .map((log, idx) => ({ log, idx }))
+    .sort((a, b) => {
+      const ta =
+        typeof a.log.createdAt === 'number' && Number.isFinite(a.log.createdAt)
+          ? a.log.createdAt
+          : null;
+      const tb =
+        typeof b.log.createdAt === 'number' && Number.isFinite(b.log.createdAt)
+          ? b.log.createdAt
+          : null;
+      if (ta !== null && tb !== null && ta !== tb) {
+        return ta - tb;
+      }
+      return a.idx - b.idx;
+    })
+    .map((entry) => entry.log);
+}
+
+/**
+ * Aggregates each slot's ACTIVE cycle only (starting from its most recent non-audit
+ * [초기 세팅] reset point or cleared after [회수]), so pre-replacement dispenses/supplies
+ * from a previous product do not bleed into the left machine table or right machine summary.
+ * Full-day cost/profit and inventory summaries continue to use ALL logs unchanged.
+ */
+export function computeDayActiveCycleByMachine(
+  supplyLogs: SupplyLogItem[]
+): Map<number, MachineDayActiveCycleTotals> {
+  const ordered = sortSupplyLogsChronologically(supplyLogs);
+  const slotMap = new Map<
+    string,
+    {
+      machineId: number;
+      initialQty: number;
+      initialAmount: number;
+      replenishQty: number;
+      replenishAmount: number;
+      dispenseQty: number;
+    }
+  >();
+
+  for (const log of ordered) {
+    const qty = Math.max(0, Math.round(Number(log.quantity) || 0));
+    const unitPrice = Math.max(0, Math.round(Number(log.unitPrice) || 0));
+    const rawAmount = Number(log.totalAmount) || 0;
+    const slotKey = `${log.machineId}::${log.slotIndex}`;
+    const prev = slotMap.get(slotKey) ?? {
+      machineId: log.machineId,
+      initialQty: 0,
+      initialAmount: 0,
+      replenishQty: 0,
+      replenishAmount: 0,
+      dispenseQty: 0,
+    };
+
+    if (log.type === 'recall') {
+      // Recall clears the active cycle for this slot
+      slotMap.set(slotKey, {
+        machineId: log.machineId,
+        initialQty: 0,
+        initialAmount: 0,
+        replenishQty: 0,
+        replenishAmount: 0,
+        dispenseQty: 0,
+      });
+    } else if (log.type === 'initial' && !isAuditAdjustmentLog(log)) {
+      // New non-audit [초기 세팅] establishes a fresh Reset Point for this slot
+      slotMap.set(slotKey, {
+        machineId: log.machineId,
+        initialQty: qty,
+        initialAmount: rawAmount > 0 ? rawAmount : qty * unitPrice,
+        replenishQty: 0,
+        replenishAmount: 0,
+        dispenseQty: 0,
+      });
+    } else if (log.type === 'initial') {
+      // Audit adjustment (+initial)
+      slotMap.set(slotKey, {
+        ...prev,
+        initialQty: prev.initialQty + qty,
+        initialAmount: prev.initialAmount + rawAmount,
+      });
+    } else if (log.type === 'dispense') {
+      slotMap.set(slotKey, {
+        ...prev,
+        dispenseQty: prev.dispenseQty + qty,
+      });
+    } else if (log.type === 'return') {
+      slotMap.set(slotKey, {
+        ...prev,
+        replenishQty: Math.max(0, prev.replenishQty - qty),
+        replenishAmount: Math.max(0, prev.replenishAmount - rawAmount),
+      });
+    } else {
+      // 'supply' | undefined
+      slotMap.set(slotKey, {
+        ...prev,
+        replenishQty: prev.replenishQty + qty,
+        replenishAmount: prev.replenishAmount + rawAmount,
+      });
+    }
+  }
+
+  const result = new Map<number, MachineDayActiveCycleTotals>();
+  for (const slot of slotMap.values()) {
+    const prev = result.get(slot.machineId) ?? {
+      initialQty: 0,
+      initialAmount: 0,
+      replenishQty: 0,
+      replenishAmount: 0,
+      dispenseQty: 0,
+    };
+    result.set(slot.machineId, {
+      initialQty: prev.initialQty + slot.initialQty,
+      initialAmount: prev.initialAmount + slot.initialAmount,
+      replenishQty: prev.replenishQty + slot.replenishQty,
+      replenishAmount: prev.replenishAmount + slot.replenishAmount,
+      dispenseQty: prev.dispenseQty + slot.dispenseQty,
+    });
+  }
+
+  return result;
+}
+
 /**
  * Aggregates a day's supplyLogs per machine using per-slot chronological net initial
  * calculation so same-slot [회수](recall) offsets that slot's [초기](initial) down to 0
@@ -1086,7 +1225,7 @@ export function computeBranchSlotStockMap(
     .sort((a, b) => a.date.localeCompare(b.date));
 
   for (const rec of sortedRecords) {
-    for (const log of rec.supplyLogs || []) {
+    for (const log of sortSupplyLogsChronologically(rec.supplyLogs || [])) {
       const slotKey = `${log.machineId}::${log.slotIndex}`;
       const qty = Math.max(0, Math.round(Number(log.quantity) || 0));
       const cleanName = normalizeProductName(log.productName || '');

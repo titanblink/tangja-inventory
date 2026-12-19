@@ -640,6 +640,7 @@ export default function App() {
                 quantity: appliedQty,
                 totalAmount: appliedQty * item.unitPrice,
                 type: 'dispense',
+                createdAt: Date.now(),
               },
             ],
           };
@@ -684,6 +685,7 @@ export default function App() {
               id: newId,
               productName: cleanName,
               totalAmount: item.quantity * item.unitPrice,
+              createdAt: item.createdAt ?? Date.now(),
             },
           ],
         };
@@ -1200,41 +1202,77 @@ export default function App() {
       let existingDispenseId: string | undefined;
       let existingAuditInitId: string | undefined;
       let existingAuditDispenseId: string | undefined;
+      let existingInitialTs: number | undefined;
+      let existingSupplyTs: number | undefined;
+      let existingSupplyMorningTs: number | undefined;
+      let existingSupplyAfternoonTs: number | undefined;
+      let existingSupplyExtraTs: number | undefined;
+      let existingDispenseTs: number | undefined;
+      let existingAuditInitTs: number | undefined;
+      let existingAuditDispenseTs: number | undefined;
 
       logs.forEach((l, idx) => {
         if (!isActiveCycleLog(l, idx)) return;
         const qty = Math.max(0, Math.round(Number(l.quantity) || 0));
+        const logTs =
+          typeof l.createdAt === 'number' && Number.isFinite(l.createdAt) && l.createdAt > 0
+            ? l.createdAt
+            : undefined;
         if (isAuditAdjustmentLog(l)) {
           if (l.type === 'dispense') {
             prevAuditDispenseQty += qty;
-            if (!existingAuditDispenseId) existingAuditDispenseId = l.id;
+            if (!existingAuditDispenseId) {
+              existingAuditDispenseId = l.id;
+              existingAuditDispenseTs = logTs;
+            }
           } else {
             prevAuditInitQty += qty;
-            if (!existingAuditInitId) existingAuditInitId = l.id;
+            if (!existingAuditInitId) {
+              existingAuditInitId = l.id;
+              existingAuditInitTs = logTs;
+            }
           }
           return;
         }
         if (l.type === 'initial') {
           prevInitialQty += qty;
-          if (!existingInitialId) existingInitialId = l.id;
+          if (!existingInitialId) {
+            existingInitialId = l.id;
+            existingInitialTs = logTs;
+          }
         } else if (l.type === 'dispense') {
           prevDispenseQty += qty;
-          if (!existingDispenseId) existingDispenseId = l.id;
+          if (!existingDispenseId) {
+            existingDispenseId = l.id;
+            existingDispenseTs = logTs;
+          }
         } else if (!l.type || l.type === 'supply') {
           prevSupplyQty += qty;
           const timeSlot = parseSupplyTimeSlot(l);
           if (timeSlot === 'morning') {
             prevSupplyMorningQty += qty;
-            if (!existingSupplyMorningId) existingSupplyMorningId = l.id;
+            if (!existingSupplyMorningId) {
+              existingSupplyMorningId = l.id;
+              existingSupplyMorningTs = logTs;
+            }
           } else if (timeSlot === 'afternoon') {
             prevSupplyAfternoonQty += qty;
-            if (!existingSupplyAfternoonId) existingSupplyAfternoonId = l.id;
+            if (!existingSupplyAfternoonId) {
+              existingSupplyAfternoonId = l.id;
+              existingSupplyAfternoonTs = logTs;
+            }
           } else if (timeSlot === 'extra') {
             prevSupplyExtraQty += qty;
-            if (!existingSupplyExtraId) existingSupplyExtraId = l.id;
+            if (!existingSupplyExtraId) {
+              existingSupplyExtraId = l.id;
+              existingSupplyExtraTs = logTs;
+            }
           } else {
             prevSupplyUnlabeledQty += qty;
-            if (!existingSupplyId) existingSupplyId = l.id;
+            if (!existingSupplyId) {
+              existingSupplyId = l.id;
+              existingSupplyTs = logTs;
+            }
           }
         }
       });
@@ -1488,6 +1526,7 @@ export default function App() {
           unitPrice: resolvedUnitPrice,
           totalAmount: targetInitial * resolvedUnitPrice,
           type: 'initial',
+          createdAt: existingInitialTs ?? ts,
         });
       }
       if (targetAuditInit > 0) {
@@ -1501,6 +1540,7 @@ export default function App() {
           totalAmount: targetAuditInit * resolvedUnitPrice,
           type: 'initial',
           memo: AUDIT_LOG_MEMO_PREFIX,
+          createdAt: existingAuditInitTs ?? ts + 1,
         });
       }
       if (hasSupplyBreakdown) {
@@ -1515,6 +1555,7 @@ export default function App() {
             totalAmount: targetSupplyMorning * resolvedUnitPrice,
             type: 'supply',
             memo: SUPPLY_SLOT_MEMOS.morning,
+            createdAt: existingSupplyMorningTs ?? existingSupplyTs ?? ts + 2,
           });
         }
         if (targetSupplyAfternoon > 0) {
@@ -1528,6 +1569,7 @@ export default function App() {
             totalAmount: targetSupplyAfternoon * resolvedUnitPrice,
             type: 'supply',
             memo: SUPPLY_SLOT_MEMOS.afternoon,
+            createdAt: existingSupplyAfternoonTs ?? ts + 3,
           });
         }
         if (targetSupplyExtra > 0) {
@@ -1541,6 +1583,7 @@ export default function App() {
             totalAmount: targetSupplyExtra * resolvedUnitPrice,
             type: 'supply',
             memo: SUPPLY_SLOT_MEMOS.extra,
+            createdAt: existingSupplyExtraTs ?? ts + 4,
           });
         }
       } else if (payload.replenishQty === undefined) {
@@ -1556,6 +1599,7 @@ export default function App() {
             totalAmount: prevSupplyMorningQty * resolvedUnitPrice,
             type: 'supply',
             memo: SUPPLY_SLOT_MEMOS.morning,
+            createdAt: existingSupplyMorningTs ?? ts + 2,
           });
         }
         if (prevSupplyAfternoonQty > 0) {
@@ -1569,6 +1613,7 @@ export default function App() {
             totalAmount: prevSupplyAfternoonQty * resolvedUnitPrice,
             type: 'supply',
             memo: SUPPLY_SLOT_MEMOS.afternoon,
+            createdAt: existingSupplyAfternoonTs ?? ts + 3,
           });
         }
         if (prevSupplyExtraQty > 0) {
@@ -1582,6 +1627,7 @@ export default function App() {
             totalAmount: prevSupplyExtraQty * resolvedUnitPrice,
             type: 'supply',
             memo: SUPPLY_SLOT_MEMOS.extra,
+            createdAt: existingSupplyExtraTs ?? ts + 4,
           });
         }
         if (prevSupplyUnlabeledQty > 0) {
@@ -1594,6 +1640,7 @@ export default function App() {
             unitPrice: resolvedUnitPrice,
             totalAmount: prevSupplyUnlabeledQty * resolvedUnitPrice,
             type: 'supply',
+            createdAt: existingSupplyTs ?? ts + 2,
           });
         }
       } else if (targetSupply > 0) {
@@ -1606,6 +1653,7 @@ export default function App() {
           unitPrice: resolvedUnitPrice,
           totalAmount: targetSupply * resolvedUnitPrice,
           type: 'supply',
+          createdAt: existingSupplyTs ?? ts + 2,
         });
       }
       if (targetDispense > 0) {
@@ -1618,6 +1666,7 @@ export default function App() {
           unitPrice: resolvedUnitPrice,
           totalAmount: targetDispense * resolvedUnitPrice,
           type: 'dispense',
+          createdAt: existingDispenseTs ?? ts + 5,
         });
       }
       if (targetAuditDispense > 0) {
@@ -1631,6 +1680,7 @@ export default function App() {
           totalAmount: targetAuditDispense * resolvedUnitPrice,
           type: 'dispense',
           memo: AUDIT_LOG_MEMO_PREFIX,
+          createdAt: existingAuditDispenseTs ?? ts + 6,
         });
       }
 
@@ -1847,6 +1897,7 @@ export default function App() {
             totalAmount: cleanRecallQty * oldUnitPrice,
             type: 'recall',
             memo: '새제품 교체 창고 회수',
+            createdAt: Date.now(),
           };
           updatedRecord = {
             ...existingRecord,
@@ -2542,6 +2593,7 @@ export default function App() {
           totalAmount: delta * unitPrice,
           type: 'dispense',
           memo: '기계관리 뽑힘 연동',
+          createdAt: Date.now(),
         });
       }
       return nextLogs;
@@ -2847,6 +2899,7 @@ export default function App() {
             unitPrice: effectivePrice,
             totalAmount: delta * effectivePrice,
             type: 'supply',
+            createdAt: Date.now(),
           });
         }
       } else {
@@ -2996,6 +3049,7 @@ export default function App() {
           totalAmount: oldQty * oldUnitPrice,
           type: 'return',
           memo: cleanMemo || (cleanNew ? `제품교환 반납 (→ ${cleanNew})` : '기존 제품 회수 · 반납'),
+          createdAt: Date.now(),
         });
       }
 
@@ -3031,6 +3085,7 @@ export default function App() {
           totalAmount: cleanSupplyQty * resolvedNewUnitPrice,
           type: 'supply',
           memo: cleanMemo || (oldName ? `제품교환 투입 (${oldName} →)` : '제품교환 투입'),
+          createdAt: Date.now() + 1,
         });
       }
 

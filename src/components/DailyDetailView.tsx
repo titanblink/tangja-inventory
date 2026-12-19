@@ -20,6 +20,7 @@ import type {
 } from '../types';
 import {
   computeBranchSlotStockMap,
+  computeDayActiveCycleByMachine,
   computeDaySummary,
   computeDaySupplyByMachine,
   computeInventorySummaries,
@@ -37,6 +38,7 @@ import {
   normalizeProductName,
   parseSupplyTimeSlot,
   resolveSlotHistoryForDate,
+  sortSupplyLogsChronologically,
   SUPPLY_SLOT_MEMOS,
 } from '../utils/calculations';
 import {
@@ -218,7 +220,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     >();
     const activeKeysBySlot = new Map<string, Set<string>>();
 
-    for (const log of supplyLogs) {
+    for (const log of sortSupplyLogsChronologically(supplyLogs)) {
       const slotPrefix = `${log.machineId}::${log.slotIndex}`;
       if (log.type === 'recall' || log.type === 'return') {
         const existingKeys = activeKeysBySlot.get(slotPrefix);
@@ -229,6 +231,16 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
           existingKeys.clear();
         }
         continue;
+      }
+      // A new non-audit [초기 세팅] establishes a fresh Reset Point for this slot
+      if (log.type === 'initial' && !isAuditAdjustmentLog(log)) {
+        const existingKeys = activeKeysBySlot.get(slotPrefix);
+        if (existingKeys) {
+          for (const fullKey of existingKeys) {
+            map.delete(fullKey);
+          }
+          existingKeys.clear();
+        }
       }
       const prodKey = normalizeProductName(log.productName || '').toLowerCase();
       const fullKey = `${slotPrefix}::${prodKey}`;
@@ -254,7 +266,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
         const delta = log.type === 'dispense' ? -qty : qty;
         map.set(fullKey, { ...prev, auditNet: prev.auditNet + delta });
       } else if (log.type === 'initial') {
-        map.set(fullKey, { ...prev, initialQty: prev.initialQty + qty });
+        map.set(fullKey, { ...prev, initialQty: qty });
       } else if (log.type === 'dispense') {
         map.set(fullKey, { ...prev, dispenseQty: prev.dispenseQty + qty });
       } else if (!log.type || log.type === 'supply') {
@@ -1227,12 +1239,19 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     });
   };
 
+  // Full-day cost/profit totals (preserves pre-replacement product replenishment cost)
   const supplyByMachine = useMemo(
     () => computeDaySupplyByMachine(supplyLogs),
     [supplyLogs]
   );
 
-  const dispensedByMachine = useMemo(() => {
+  // Active-cycle totals per machine (only counts logs after each slot's latest [초기 세팅] reset point)
+  const activeCycleByMachine = useMemo(
+    () => computeDayActiveCycleByMachine(supplyLogs),
+    [supplyLogs]
+  );
+
+  const fullDispensedByMachine = useMemo(() => {
     const map = new Map<number, number>();
     for (const m of state.machines) {
       let total = 0;
@@ -1255,13 +1274,13 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
   );
 
   const selectedMachineDispense = selectedMachine
-    ? (dispensedByMachine.get(selectedMachine.id) ?? 0)
+    ? (activeCycleByMachine.get(selectedMachine.id)?.dispenseQty ?? 0)
     : 0;
   const selectedMachineSupply = selectedMachine
-    ? (supplyByMachine.get(selectedMachine.id)?.replenishQty ?? 0)
+    ? (activeCycleByMachine.get(selectedMachine.id)?.replenishQty ?? 0)
     : 0;
   const selectedMachineInitial = selectedMachine
-    ? (supplyByMachine.get(selectedMachine.id)?.initialQty ?? 0)
+    ? (activeCycleByMachine.get(selectedMachine.id)?.initialQty ?? 0)
     : 0;
 
   const marginPct =
@@ -1487,20 +1506,28 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
               <tbody className="divide-y divide-slate-100">
                 {activeMachines.map((machine) => {
                   const rev = machineRevenues[machine.id] ?? 0;
-                  const sup = supplyByMachine.get(machine.id) ?? {
+                  const fullSup = supplyByMachine.get(machine.id) ?? {
                     replenishQty: 0,
                     replenishAmount: 0,
                     initialQty: 0,
                     initialAmount: 0,
                   };
-                  const machineDispensedQty = dispensedByMachine.get(machine.id) ?? 0;
-                  const profit = rev - sup.replenishAmount;
+                  const sup = activeCycleByMachine.get(machine.id) ?? {
+                    replenishQty: 0,
+                    replenishAmount: 0,
+                    initialQty: 0,
+                    initialAmount: 0,
+                    dispenseQty: 0,
+                  };
+                  const machineDispensedQty = sup.dispenseQty;
+                  const fullMachineDispensedQty = fullDispensedByMachine.get(machine.id) ?? 0;
+                  const profit = rev - fullSup.replenishAmount;
                   const isSelected = selectedMachine?.id === machine.id;
                   const hasActivity =
                     rev !== 0 ||
-                    sup.replenishAmount !== 0 ||
-                    sup.replenishQty !== 0 ||
-                    machineDispensedQty !== 0 ||
+                    fullSup.replenishAmount !== 0 ||
+                    fullSup.replenishQty !== 0 ||
+                    fullMachineDispensedQty !== 0 ||
                     sup.initialQty !== 0;
 
                   return (

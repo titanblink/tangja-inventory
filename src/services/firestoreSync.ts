@@ -145,6 +145,9 @@ function sanitizeDailyLedgerPayload(uid: string, record: DailyRecord) {
               ? 'dispense'
               : 'supply',
     memo: (log.memo || '').trim().slice(0, 200),
+    ...(typeof log.createdAt === 'number' && Number.isFinite(log.createdAt) && log.createdAt > 0
+      ? { createdAt: Math.round(log.createdAt) }
+      : {}),
   }));
 
   return {
