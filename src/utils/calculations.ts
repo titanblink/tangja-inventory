@@ -11,6 +11,7 @@ import type {
   PurchaseRecord,
   ReplenishmentAlert,
   SlotProductHistoryEntry,
+  SlotStockLocation,
   StoreBranch,
   StoreMachineStockSummary,
   SupplyLogItem,
@@ -1216,6 +1217,35 @@ export function computeInventorySummaries(state: AppState): {
     };
   }
 
+  // 4. Build per-store, per-product active slot locations from chronological logs (qty >= 1 only)
+  const storeProductLocations = new Map<string, Map<string, SlotStockLocation[]>>();
+  for (const branch of allStores) {
+    const slotMap = computeBranchSlotStockMap(branch);
+    const prodLocMap = new Map<string, SlotStockLocation[]>();
+    for (const [slotKey, entry] of slotMap.entries()) {
+      const [machineIdStr, slotIndexStr] = slotKey.split('::');
+      const machineId = Number(machineIdStr);
+      const slotIndex = Number(slotIndexStr);
+      if (!Number.isFinite(machineId) || !Number.isFinite(slotIndex)) continue;
+      for (const [prodKey, rawQty] of Object.entries(entry.byProduct)) {
+        const qty = Math.max(0, Math.round(Number(rawQty) || 0));
+        if (qty < 1) continue;
+        const list = prodLocMap.get(prodKey) ?? [];
+        list.push({
+          machineId,
+          slotIndex,
+          qty,
+          label: `${machineId}-${slotIndex}`,
+        });
+        prodLocMap.set(prodKey, list);
+      }
+    }
+    for (const list of prodLocMap.values()) {
+      list.sort((a, b) => a.machineId - b.machineId || a.slotIndex - b.slotIndex);
+    }
+    storeProductLocations.set(branch.id, prodLocMap);
+  }
+
   for (const acc of map.values()) {
     const avgUnitPrice =
       acc.totalPurchasedQty > 0
@@ -1229,14 +1259,20 @@ export function computeInventorySummaries(state: AppState): {
     const machineQtyByStore: Record<string, StoreMachineStockSummary> = {};
     let machineQty = 0;
     let machineAmount = 0;
+    const accKey = acc.displayName.toLowerCase();
     for (const st of storeList) {
       const storeQty = acc.storeMachineQty[st.id] ?? 0;
       const storeAmount = storeQty * valuationPrice;
+      const locations =
+        storeQty > 0
+          ? (storeProductLocations.get(st.id)?.get(accKey) ?? [])
+          : [];
       machineQtyByStore[st.id] = {
         storeId: st.id,
         storeName: st.name,
         qty: storeQty,
         amount: storeAmount,
+        locations,
       };
       machineQty += storeQty;
       machineAmount += storeAmount;

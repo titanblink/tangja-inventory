@@ -97,11 +97,19 @@ export interface DaySummary {
   hasData: boolean;
 }
 
+export interface SlotStockLocation {
+  machineId: number;
+  slotIndex: number;
+  qty: number;
+  label: string; // e.g., "1-3", "18-13", "12-1"
+}
+
 export interface StoreMachineStockSummary {
   storeId: string;
   storeName: string;
   qty: number;
   amount: number;
+  locations?: SlotStockLocation[];
 }
 
 export interface ProductInventorySummary {

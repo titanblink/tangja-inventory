@@ -1932,24 +1932,60 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                         const storeStock = p.machineQtyByStore[st.id] ?? {
                           qty: 0,
                           amount: 0,
+                          locations: [],
                         };
+                        const locations =
+                          storeStock.qty > 0 ? (storeStock.locations ?? []) : [];
+                        const visibleLocations = locations.slice(0, 2);
+                        const hiddenCount = Math.max(
+                          0,
+                          locations.length - visibleLocations.length
+                        );
+                        const locationTooltip =
+                          locations.length > 0
+                            ? `${st.name} 투입 위치 (${locations.length}곳): ${locations
+                                .map((loc) => `${loc.label}(${formatNumber(loc.qty)}개)`)
+                                .join(', ')}`
+                            : undefined;
                         return (
                           <td
                             key={st.id}
                             className="py-2.5 px-3 text-right font-mono-num whitespace-nowrap"
                           >
-                            <span
-                              className={`font-semibold ${
-                                storeStock.qty < 0
-                                  ? 'text-rose-700'
-                                  : storeStock.qty > 0
-                                    ? 'text-blue-700'
-                                    : 'text-slate-400'
-                              }`}
-                            >
-                              {formatNumber(storeStock.qty)}개
-                            </span>
-                            <span className="block text-[11px] text-slate-500">
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              <span
+                                className={`font-semibold ${
+                                  storeStock.qty < 0
+                                    ? 'text-rose-700'
+                                    : storeStock.qty > 0
+                                      ? 'text-blue-700'
+                                      : 'text-slate-400'
+                                }`}
+                              >
+                                {formatNumber(storeStock.qty)}개
+                              </span>
+                              {locations.length > 0 && (
+                                <span
+                                  title={locationTooltip}
+                                  className="inline-flex items-center gap-0.5 cursor-help"
+                                >
+                                  {visibleLocations.map((loc) => (
+                                    <span
+                                      key={loc.label}
+                                      className="inline-flex items-center px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200/80 text-[10px] font-semibold leading-none"
+                                    >
+                                      {loc.label}
+                                    </span>
+                                  ))}
+                                  {hiddenCount > 0 && (
+                                    <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200 text-[10px] font-medium leading-none">
+                                      외 {hiddenCount}곳
+                                    </span>
+                                  )}
+                                </span>
+                              )}
+                            </div>
+                            <span className="block text-[11px] text-slate-500 mt-0.5">
                               {formatKRW(storeStock.amount)}
                             </span>
                           </td>
