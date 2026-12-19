@@ -2461,6 +2461,10 @@ export default function App() {
               nextHistory.length > 0 ? (latestOpen ? latestOpen.productName : '') : s.productName;
             const nextUnitPrice =
               nextHistory.length > 0 ? (latestOpen ? latestOpen.unitPrice : 0) : s.unitPrice;
+            const nextParLevel =
+              latestOpen?.parLevel && latestOpen.parLevel > 0
+                ? latestOpen.parLevel
+                : s.parLevel;
             const expectedQty = !nextProductName.trim()
               ? 0
               : getSlotStockFromLogs(slotStockMap, m.id, s.slotIndex, nextProductName);
@@ -2471,6 +2475,7 @@ export default function App() {
               expectedQty !== (s.quantity || 0) ||
               nextProductName !== s.productName ||
               nextUnitPrice !== s.unitPrice ||
+              nextParLevel !== s.parLevel ||
               historyChanged;
 
             if (!slotChanged) {
@@ -2483,6 +2488,7 @@ export default function App() {
               productName: nextProductName,
               unitPrice: nextUnitPrice,
               quantity: expectedQty,
+              parLevel: nextParLevel,
               productHistory: nextHistory,
             };
           });

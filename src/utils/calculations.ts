@@ -484,19 +484,83 @@ export function sortSupplyLogsChronologically(
     .map((log, idx) => ({ log, idx }))
     .sort((a, b) => {
       const ta =
-        typeof a.log.createdAt === 'number' && Number.isFinite(a.log.createdAt)
+        typeof a.log.createdAt === 'number' &&
+        Number.isFinite(a.log.createdAt) &&
+        a.log.createdAt > 0
           ? a.log.createdAt
           : null;
       const tb =
-        typeof b.log.createdAt === 'number' && Number.isFinite(b.log.createdAt)
+        typeof b.log.createdAt === 'number' &&
+        Number.isFinite(b.log.createdAt) &&
+        b.log.createdAt > 0
           ? b.log.createdAt
           : null;
       if (ta !== null && tb !== null && ta !== tb) {
         return ta - tb;
       }
+      // For same-slot logs missing timestamps (or with identical timestamps),
+      // order [회수](recall) before non-audit [초기](initial) so same-day replacement
+      // deterministically settles on the newly initialized product rather than empty.
+      const sameSlot =
+        a.log.machineId === b.log.machineId && a.log.slotIndex === b.log.slotIndex;
+      if (sameSlot) {
+        const aIsRecall = a.log.type === 'recall';
+        const bIsRecall = b.log.type === 'recall';
+        const aIsDirectInit = a.log.type === 'initial' && !isAuditAdjustmentLog(a.log);
+        const bIsDirectInit = b.log.type === 'initial' && !isAuditAdjustmentLog(b.log);
+        if (aIsRecall && bIsDirectInit) return -1;
+        if (aIsDirectInit && bIsRecall) return 1;
+      }
       return a.idx - b.idx;
     })
     .map((entry) => entry.log);
+}
+
+function computeSingleSlotProductStockAsOf(
+  machineId: number,
+  slotIndex: number,
+  productName: string,
+  dailyRecords: Record<string, DailyRecord>,
+  asOfDate: string
+): number {
+  const targetKey = normalizeProductName(productName).toLowerCase();
+  if (!targetKey) return 0;
+
+  let balance = 0;
+  let activeKey = '';
+  const sortedRecords = Object.values(dailyRecords || {})
+    .filter((rec) => rec.date <= asOfDate)
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  for (const rec of sortedRecords) {
+    for (const log of sortSupplyLogsChronologically(rec.supplyLogs || [])) {
+      if (log.machineId !== machineId || log.slotIndex !== slotIndex) continue;
+      const qty = Math.max(0, Math.round(Number(log.quantity) || 0));
+      const cleanName = normalizeProductName(log.productName || '');
+      const isPlaceholder = isPlaceholderSlotProductName(cleanName, machineId, slotIndex);
+      const nameKey = isPlaceholder ? '' : cleanName.toLowerCase();
+
+      if (log.type === 'recall') {
+        if (!nameKey || nameKey === targetKey || (!activeKey && balance > 0)) {
+          balance = 0;
+          if (!nameKey || activeKey === nameKey) activeKey = '';
+        }
+      } else if (log.type === 'return' || log.type === 'dispense') {
+        const prodKey = nameKey || activeKey;
+        if (prodKey === targetKey) {
+          balance = Math.max(0, balance - qty);
+        }
+      } else {
+        const prodKey = nameKey || activeKey;
+        if (prodKey === targetKey) {
+          balance = Math.max(0, balance + qty);
+        }
+        if (nameKey) activeKey = nameKey;
+      }
+    }
+  }
+
+  return balance;
 }
 
 /**
@@ -879,15 +943,25 @@ export function buildSlotHistoryFromLogs(
   );
 
   for (const rec of sortedRecords) {
-    for (const log of rec.supplyLogs || []) {
+    for (const log of sortSupplyLogsChronologically(rec.supplyLogs || [])) {
       if (log.machineId !== machineId || log.slotIndex !== slot.slotIndex) continue;
 
       if (log.type === 'recall') {
-        if (openEntry) {
+        const rawRecallName = normalizeProductName(log.productName || '');
+        const recallName = isPlaceholderSlotProductName(rawRecallName, machineId, slot.slotIndex)
+          ? ''
+          : rawRecallName;
+        const shouldCloseOpen =
+          !recallName ||
+          !openEntry?.productName ||
+          openEntry.productName.toLowerCase() === recallName.toLowerCase();
+        if (openEntry && shouldCloseOpen) {
           openEntry.endDate = rec.date;
           openEntry = null;
         }
-        hadReset = true;
+        if (shouldCloseOpen) {
+          hadReset = true;
+        }
         continue;
       }
 
@@ -987,13 +1061,18 @@ export function syncSlotHistoryWithLogs(
         (ex.startDate === entry.startDate ||
           (ex.startDate <= entry.startDate && (!ex.endDate || entry.startDate < ex.endDate)))
     );
+    const resolvedPar =
+      matched?.parLevel !== undefined && Number(matched.parLevel) > 0
+        ? Math.max(0, Math.round(Number(matched.parLevel) || 0))
+        : Math.max(0, Math.round(Number(slot.parLevel) || 0));
     return {
       ...entry,
-      ...(matched?.parLevel !== undefined ? { parLevel: matched.parLevel } : {}),
+      parLevel: resolvedPar,
     };
   });
 
-  // Preserve an explicit 0-qty recall endDate from existing history if no logs occurred on/after it
+  // Preserve an explicit 0-qty recall endDate from existing history ONLY when
+  // no logs occurred on/after it AND chronological stock is actually 0.
   const lastMerged = merged[merged.length - 1];
   if (lastMerged && !lastMerged.endDate) {
     const matchingClosed = existing.find(
@@ -1015,7 +1094,14 @@ export function syncSlotHistoryWithLogs(
               l.type !== 'return'
           )
       );
-      if (!hasLogOnOrAfterClose) {
+      const stockAtClose = computeSingleSlotProductStockAsOf(
+        machineId,
+        slot.slotIndex,
+        lastMerged.productName,
+        dailyRecords,
+        matchingClosed.endDate
+      );
+      if (!hasLogOnOrAfterClose && stockAtClose <= 0) {
         lastMerged.endDate = matchingClosed.endDate;
       }
     }
@@ -1076,8 +1162,30 @@ export function resolveSlotHistoryForDate(
   const storedActive =
     storedMatching.length > 0 ? storedMatching[storedMatching.length - 1] : null;
 
-  // 1. Highest priority: direct non-audit [초기] log recorded on `dateStr` (after last recall/return on `dateStr`)
-  const dayLogs = dailyRecords?.[dateStr]?.supplyLogs ?? [];
+  const resolveParLevel = (
+    productName: string,
+    matchedStored?: SlotProductHistoryEntry | null
+  ): number => {
+    if (matchedStored && Number(matchedStored.parLevel) > 0) {
+      return Math.max(0, Math.round(Number(matchedStored.parLevel) || 0));
+    }
+    const cleanKey = normalizeProductName(productName).toLowerCase();
+    if (cleanKey) {
+      for (let i = storedEntries.length - 1; i >= 0; i--) {
+        const e = storedEntries[i];
+        if (
+          normalizeProductName(e.productName).toLowerCase() === cleanKey &&
+          Number(e.parLevel) > 0
+        ) {
+          return Math.max(0, Math.round(Number(e.parLevel) || 0));
+        }
+      }
+    }
+    return Math.max(0, Math.round(Number(slot.parLevel) || 0));
+  };
+
+  // 1. Highest priority: direct non-audit [초기] log recorded on `dateStr` (after last recall/return in chronological order)
+  const dayLogs = sortSupplyLogsChronologically(dailyRecords?.[dateStr]?.supplyLogs ?? []);
   let lastResetIdx = -1;
   for (let i = dayLogs.length - 1; i >= 0; i--) {
     const l = dayLogs[i];
@@ -1128,28 +1236,30 @@ export function resolveSlotHistoryForDate(
           : matchedStored
             ? Math.max(0, Math.round(Number(matchedStored.unitPrice) || 0))
             : 0,
-      parLevel: Math.max(
-        0,
-        Math.round(
-          Number(matchedStored?.parLevel !== undefined ? matchedStored.parLevel : slot.parLevel) ||
-            0
-        )
-      ),
+      parLevel: resolveParLevel(directName, matchedStored),
       startDate: matchedStored?.startDate || dateStr,
       hasHistoryEntry: true,
     };
   }
 
-  // 2. Otherwise pick the most recent active entry with startDate <= dateStr,
-  // allowing log-derived product switches newer than storedActive to take effect immediately.
+  // 2. Always derive live carryover from chronological logs on/before `dateStr`
+  // so an empty/stale Firestore snapshot never wipes a slot that has remaining stock from D-1.
   const logEntries = buildSlotHistoryFromLogs(slot, machineId, dailyRecords);
   const logMatching = logEntries.filter(
     (e) => e.startDate <= dateStr && (!e.endDate || dateStr < e.endDate)
   );
   const logActive = logMatching.length > 0 ? logMatching[logMatching.length - 1] : null;
 
-  const isExplicitlyClosedOnOrBeforeDate = Boolean(
-    logActive &&
+  if (logActive) {
+    const stockAsOfDate = computeSingleSlotProductStockAsOf(
+      machineId,
+      slot.slotIndex,
+      logActive.productName,
+      dailyRecords,
+      dateStr
+    );
+    const isExplicitlyClearedEmpty =
+      stockAsOfDate <= 0 &&
       Array.isArray(slot.productHistory) &&
       slot.productHistory.some(
         (ex) =>
@@ -1158,17 +1268,38 @@ export function resolveSlotHistoryForDate(
           ex.startDate <= logActive.startDate &&
           normalizeProductName(ex.productName).toLowerCase() ===
             logActive.productName.toLowerCase()
-      )
-  );
+      );
 
-  const active =
-    logActive &&
-    !isExplicitlyClosedOnOrBeforeDate &&
-    (!storedActive || logActive.startDate > storedActive.startDate)
-      ? logActive
-      : storedActive;
+    if (!isExplicitlyClearedEmpty) {
+      const matchedStored =
+        storedActive &&
+        normalizeProductName(storedActive.productName).toLowerCase() ===
+          logActive.productName.toLowerCase()
+          ? storedActive
+          : storedMatching.find(
+              (e) =>
+                normalizeProductName(e.productName).toLowerCase() ===
+                logActive.productName.toLowerCase()
+            ) ?? null;
 
-  if (!active) {
+      return {
+        entry: matchedStored,
+        productName: logActive.productName,
+        unitPrice:
+          Math.max(0, Math.round(Number(logActive.unitPrice) || 0)) ||
+          (matchedStored ? Math.max(0, Math.round(Number(matchedStored.unitPrice) || 0)) : 0),
+        parLevel: resolveParLevel(logActive.productName, matchedStored),
+        startDate: logActive.startDate,
+        hasHistoryEntry: true,
+      };
+    }
+  }
+
+  // 3. If logs exist up to `dateStr` and explicitly ended in a recall with no later product, keep slot empty
+  const hasEndedInRecall =
+    logEntries.length > 0 &&
+    logEntries.every((e) => Boolean(e.endDate && e.endDate <= dateStr));
+  if (hasEndedInRecall) {
     return {
       entry: null,
       productName: '',
@@ -1179,16 +1310,25 @@ export function resolveSlotHistoryForDate(
     };
   }
 
+  // 4. Fallback for slots configured directly in machine settings without any daily logs yet
+  if (storedActive) {
+    return {
+      entry: storedActive,
+      productName: storedActive.productName,
+      unitPrice: Math.max(0, Math.round(Number(storedActive.unitPrice) || 0)),
+      parLevel: resolveParLevel(storedActive.productName, storedActive),
+      startDate: storedActive.startDate,
+      hasHistoryEntry: true,
+    };
+  }
+
   return {
-    entry: storedActive && storedActive.id === active.id ? storedActive : null,
-    productName: active.productName,
-    unitPrice: Math.max(0, Math.round(Number(active.unitPrice) || 0)),
-    parLevel: Math.max(
-      0,
-      Math.round(Number(active.parLevel !== undefined ? active.parLevel : slot.parLevel) || 0)
-    ),
-    startDate: active.startDate,
-    hasHistoryEntry: true,
+    entry: null,
+    productName: '',
+    unitPrice: 0,
+    parLevel: 0,
+    startDate: '',
+    hasHistoryEntry: false,
   };
 }
 
@@ -1242,13 +1382,27 @@ export function computeBranchSlotStockMap(
       };
 
       if (log.type === 'recall') {
-        if (nameKey) entry.byProduct[nameKey] = 0;
-        if (entry.activeProductKey) entry.byProduct[entry.activeProductKey] = 0;
-        entry.balance = 0;
-        entry.activeProductKey = '';
-        entry.activeProductName = '';
-        entry.activeUnitPrice = 0;
-        entry.resetOccurred = true;
+        const isPlaceholder = isPlaceholderSlotProductName(
+          cleanName,
+          log.machineId,
+          log.slotIndex
+        );
+        if (nameKey && !isPlaceholder) {
+          entry.byProduct[nameKey] = 0;
+        }
+        const shouldClearActive =
+          isPlaceholder ||
+          !nameKey ||
+          !entry.activeProductKey ||
+          entry.activeProductKey === nameKey;
+        if (shouldClearActive) {
+          if (entry.activeProductKey) entry.byProduct[entry.activeProductKey] = 0;
+          entry.balance = 0;
+          entry.activeProductKey = '';
+          entry.activeProductName = '';
+          entry.activeUnitPrice = 0;
+          entry.resetOccurred = true;
+        }
       } else if (log.type === 'return') {
         const prodKey = nameKey || entry.activeProductKey;
         if (prodKey) {
