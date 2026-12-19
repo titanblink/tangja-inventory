@@ -207,6 +207,11 @@ export interface SlotDailyAutoSyncPayload {
   currentQty?: number;
   initialQty?: number;
   replenishQty?: number;
+  supplyBreakdown?: {
+    morning: number;
+    afternoon: number;
+    extra: number;
+  };
   dispenseQty?: number;
   parLevel?: number;
 }

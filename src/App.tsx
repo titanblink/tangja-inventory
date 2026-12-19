@@ -51,6 +51,7 @@ import type {
 } from './types';
 import {
   AUDIT_LOG_MEMO_PREFIX,
+  SUPPLY_SLOT_MEMOS,
   computeBranchSlotStockMap,
   computeInventorySummaries,
   getAllStores,
@@ -63,6 +64,7 @@ import {
   lookupProductUnitPrice,
   normalizeAppState,
   normalizeProductName,
+  parseSupplyTimeSlot,
   resizeMachineSlots,
   resolvePurchaseAmounts,
   resolveSlotHistoryForDate,
@@ -1183,11 +1185,18 @@ export default function App() {
 
       let prevInitialQty = 0;
       let prevSupplyQty = 0;
+      let prevSupplyMorningQty = 0;
+      let prevSupplyAfternoonQty = 0;
+      let prevSupplyExtraQty = 0;
+      let prevSupplyUnlabeledQty = 0;
       let prevDispenseQty = 0;
       let prevAuditInitQty = 0;
       let prevAuditDispenseQty = 0;
       let existingInitialId: string | undefined;
       let existingSupplyId: string | undefined;
+      let existingSupplyMorningId: string | undefined;
+      let existingSupplyAfternoonId: string | undefined;
+      let existingSupplyExtraId: string | undefined;
       let existingDispenseId: string | undefined;
       let existingAuditInitId: string | undefined;
       let existingAuditDispenseId: string | undefined;
@@ -1213,22 +1222,53 @@ export default function App() {
           if (!existingDispenseId) existingDispenseId = l.id;
         } else if (!l.type || l.type === 'supply') {
           prevSupplyQty += qty;
-          if (!existingSupplyId) existingSupplyId = l.id;
+          const timeSlot = parseSupplyTimeSlot(l);
+          if (timeSlot === 'morning') {
+            prevSupplyMorningQty += qty;
+            if (!existingSupplyMorningId) existingSupplyMorningId = l.id;
+          } else if (timeSlot === 'afternoon') {
+            prevSupplyAfternoonQty += qty;
+            if (!existingSupplyAfternoonId) existingSupplyAfternoonId = l.id;
+          } else if (timeSlot === 'extra') {
+            prevSupplyExtraQty += qty;
+            if (!existingSupplyExtraId) existingSupplyExtraId = l.id;
+          } else {
+            prevSupplyUnlabeledQty += qty;
+            if (!existingSupplyId) existingSupplyId = l.id;
+          }
         }
       });
+
+      const hasSupplyBreakdown = payload.supplyBreakdown !== undefined;
+      const targetSupplyMorning = hasSupplyBreakdown
+        ? Math.max(0, Math.round(Number(payload.supplyBreakdown!.morning) || 0))
+        : prevSupplyMorningQty;
+      const targetSupplyAfternoon = hasSupplyBreakdown
+        ? Math.max(0, Math.round(Number(payload.supplyBreakdown!.afternoon) || 0))
+        : prevSupplyAfternoonQty;
+      const targetSupplyExtra = hasSupplyBreakdown
+        ? Math.max(0, Math.round(Number(payload.supplyBreakdown!.extra) || 0))
+        : prevSupplyExtraQty;
 
       const targetInitial =
         payload.initialQty !== undefined
           ? Math.max(0, Math.round(Number(payload.initialQty) || 0))
           : prevInitialQty;
-      const targetSupply =
-        payload.replenishQty !== undefined
+      const targetSupply = hasSupplyBreakdown
+        ? targetSupplyMorning + targetSupplyAfternoon + targetSupplyExtra
+        : payload.replenishQty !== undefined
           ? Math.max(0, Math.round(Number(payload.replenishQty) || 0))
           : prevSupplyQty;
       const targetDispense =
         payload.dispenseQty !== undefined
           ? Math.max(0, Math.round(Number(payload.dispenseQty) || 0))
           : prevDispenseQty;
+
+      const supplyBreakdownChanged =
+        hasSupplyBreakdown &&
+        (targetSupplyMorning !== prevSupplyMorningQty + prevSupplyUnlabeledQty ||
+          targetSupplyAfternoon !== prevSupplyAfternoonQty ||
+          targetSupplyExtra !== prevSupplyExtraQty);
 
       const deltaInitial = targetInitial - prevInitialQty;
       const deltaSupply = targetSupply - prevSupplyQty;
@@ -1373,7 +1413,8 @@ export default function App() {
         deltaSupply !== 0 ||
         deltaDispense !== 0 ||
         deltaAuditInit !== 0 ||
-        deltaAuditDispense !== 0;
+        deltaAuditDispense !== 0 ||
+        supplyBreakdownChanged;
 
       if (
         !hasQtyChange &&
@@ -1447,7 +1488,100 @@ export default function App() {
           memo: AUDIT_LOG_MEMO_PREFIX,
         });
       }
-      if (targetSupply > 0) {
+      if (hasSupplyBreakdown) {
+        if (targetSupplyMorning > 0) {
+          rebuiltSlotLogs.push({
+            id: existingSupplyMorningId || existingSupplyId || `sup-am-${ts}-${payload.slotIndex}`,
+            machineId: payload.machineId,
+            slotIndex: payload.slotIndex,
+            productName: logProductName,
+            quantity: targetSupplyMorning,
+            unitPrice: resolvedUnitPrice,
+            totalAmount: targetSupplyMorning * resolvedUnitPrice,
+            type: 'supply',
+            memo: SUPPLY_SLOT_MEMOS.morning,
+          });
+        }
+        if (targetSupplyAfternoon > 0) {
+          rebuiltSlotLogs.push({
+            id: existingSupplyAfternoonId || `sup-pm-${ts}-${payload.slotIndex}`,
+            machineId: payload.machineId,
+            slotIndex: payload.slotIndex,
+            productName: logProductName,
+            quantity: targetSupplyAfternoon,
+            unitPrice: resolvedUnitPrice,
+            totalAmount: targetSupplyAfternoon * resolvedUnitPrice,
+            type: 'supply',
+            memo: SUPPLY_SLOT_MEMOS.afternoon,
+          });
+        }
+        if (targetSupplyExtra > 0) {
+          rebuiltSlotLogs.push({
+            id: existingSupplyExtraId || `sup-ex-${ts}-${payload.slotIndex}`,
+            machineId: payload.machineId,
+            slotIndex: payload.slotIndex,
+            productName: logProductName,
+            quantity: targetSupplyExtra,
+            unitPrice: resolvedUnitPrice,
+            totalAmount: targetSupplyExtra * resolvedUnitPrice,
+            type: 'supply',
+            memo: SUPPLY_SLOT_MEMOS.extra,
+          });
+        }
+      } else if (payload.replenishQty === undefined) {
+        // Preserve existing time-slotted & unlabeled supply logs when editing other fields (e.g. initial tab)
+        if (prevSupplyMorningQty > 0) {
+          rebuiltSlotLogs.push({
+            id: existingSupplyMorningId || `sup-am-${ts}-${payload.slotIndex}`,
+            machineId: payload.machineId,
+            slotIndex: payload.slotIndex,
+            productName: logProductName,
+            quantity: prevSupplyMorningQty,
+            unitPrice: resolvedUnitPrice,
+            totalAmount: prevSupplyMorningQty * resolvedUnitPrice,
+            type: 'supply',
+            memo: SUPPLY_SLOT_MEMOS.morning,
+          });
+        }
+        if (prevSupplyAfternoonQty > 0) {
+          rebuiltSlotLogs.push({
+            id: existingSupplyAfternoonId || `sup-pm-${ts}-${payload.slotIndex}`,
+            machineId: payload.machineId,
+            slotIndex: payload.slotIndex,
+            productName: logProductName,
+            quantity: prevSupplyAfternoonQty,
+            unitPrice: resolvedUnitPrice,
+            totalAmount: prevSupplyAfternoonQty * resolvedUnitPrice,
+            type: 'supply',
+            memo: SUPPLY_SLOT_MEMOS.afternoon,
+          });
+        }
+        if (prevSupplyExtraQty > 0) {
+          rebuiltSlotLogs.push({
+            id: existingSupplyExtraId || `sup-ex-${ts}-${payload.slotIndex}`,
+            machineId: payload.machineId,
+            slotIndex: payload.slotIndex,
+            productName: logProductName,
+            quantity: prevSupplyExtraQty,
+            unitPrice: resolvedUnitPrice,
+            totalAmount: prevSupplyExtraQty * resolvedUnitPrice,
+            type: 'supply',
+            memo: SUPPLY_SLOT_MEMOS.extra,
+          });
+        }
+        if (prevSupplyUnlabeledQty > 0) {
+          rebuiltSlotLogs.push({
+            id: existingSupplyId || `sup-${ts}-${payload.slotIndex}`,
+            machineId: payload.machineId,
+            slotIndex: payload.slotIndex,
+            productName: logProductName,
+            quantity: prevSupplyUnlabeledQty,
+            unitPrice: resolvedUnitPrice,
+            totalAmount: prevSupplyUnlabeledQty * resolvedUnitPrice,
+            type: 'supply',
+          });
+        }
+      } else if (targetSupply > 0) {
         rebuiltSlotLogs.push({
           id: existingSupplyId || `sup-${ts}-${payload.slotIndex}`,
           machineId: payload.machineId,

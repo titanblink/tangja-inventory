@@ -602,6 +602,25 @@ export function isAuditAdjustmentLog(log: Pick<SupplyLogItem, 'memo'>): boolean 
   return Boolean(log.memo && log.memo.startsWith(AUDIT_LOG_MEMO_PREFIX));
 }
 
+export type SupplyTimeSlot = 'morning' | 'afternoon' | 'extra';
+
+export const SUPPLY_SLOT_MEMOS: Record<SupplyTimeSlot, string> = {
+  morning: '[보충-오전]',
+  afternoon: '[보충-오후]',
+  extra: '[보충-추가]',
+};
+
+export function parseSupplyTimeSlot(
+  log: Pick<SupplyLogItem, 'memo' | 'type'>
+): SupplyTimeSlot | null {
+  if (log.type && log.type !== 'supply') return null;
+  const memo = (log.memo || '').trim();
+  if (memo === SUPPLY_SLOT_MEMOS.morning || memo.startsWith('보충-오전')) return 'morning';
+  if (memo === SUPPLY_SLOT_MEMOS.afternoon || memo.startsWith('보충-오후')) return 'afternoon';
+  if (memo === SUPPLY_SLOT_MEMOS.extra || memo.startsWith('보충-추가')) return 'extra';
+  return null;
+}
+
 function isPlaceholderSlotProductName(
   rawName: string,
   machineId: number,
