@@ -317,6 +317,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     dateStr,
     storeScopeKey,
     state,
+    panelTab,
     dayLogsBySlotProduct,
     onSyncSlotDailyEntry,
     onUpdateSlotParLevel,
@@ -325,6 +326,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     dateStr,
     storeScopeKey,
     state,
+    panelTab,
     dayLogsBySlotProduct,
     onSyncSlotDailyEntry,
     onUpdateSlotParLevel,
@@ -509,6 +511,44 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
         Math.max(0, Math.round(Number(currentDraft.dispenseQty) || 0)) > 0) ||
       (currentDraft.currentQty !== undefined &&
         Math.max(0, Math.round(Number(currentDraft.currentQty) || 0)) > 0);
+
+    const hasNonInitialQtyDraft =
+      hasValidCurrentQty ||
+      currentDraft.replenishQty !== undefined ||
+      hasSupplyBreakdownDraft ||
+      currentDraft.dispenseQty !== undefined ||
+      currentDraft.parLevel !== undefined;
+
+    const draftInitialNum =
+      currentDraft.initialQty !== undefined && currentDraft.initialQty.trim() !== ''
+        ? Math.max(0, Math.round(Number(currentDraft.initialQty) || 0))
+        : null;
+
+    // Look up saved initialQty for this slot/product in current day logs
+    const guardCleanKey = normalizeProductName(cleanName || dateHistory.productName).toLowerCase();
+    const guardPlaceholderKey = `${machineId}번(${slotIndex}칸) 제품`.toLowerCase();
+    const savedForGuard =
+      (guardCleanKey
+        ? ctx.dayLogsBySlotProduct.get(`${machineId}::${slotIndex}::${guardCleanKey}`)
+        : undefined) ??
+      ctx.dayLogsBySlotProduct.get(`${machineId}::${slotIndex}::${guardPlaceholderKey}`);
+    const savedInitialQtyForGuard = savedForGuard?.initialQty ?? 0;
+
+    // Protect [초기 세팅] draft (productName + auto-matched unitPrice) when no positive initialQty has been entered yet
+    // and there is no existing saved initial log to update/clear.
+    if (
+      ctx.panelTab === 'initial' &&
+      !hasNonInitialQtyDraft &&
+      savedInitialQtyForGuard === 0 &&
+      (draftInitialNum === null || draftInitialNum === 0) &&
+      (currentDraft.productName !== undefined ||
+        currentDraft.unitPrice !== undefined ||
+        currentDraft.initialQty !== undefined)
+    ) {
+      slotDraftsRef.current[key] = currentDraft;
+      setSlotDrafts((prev) => ({ ...prev, [key]: currentDraft }));
+      return;
+    }
 
     if (!cleanName && hasPositiveQtyInput) {
       slotDraftsRef.current[key] = currentDraft;
@@ -792,10 +832,31 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     val: string
   ) => {
     const matchedPrice = lookupProductUnitPrice(val, state);
-    scheduleSlotSync(machineId, slotIndex, {
-      productName: val,
-      ...(matchedPrice !== null ? { unitPrice: String(matchedPrice) } : {}),
-    });
+    const key = getSlotScopeKey(machineId, slotIndex);
+    const existingDraft = slotDraftsRef.current[key] ?? {};
+    const draftInitNum =
+      existingDraft.initialQty !== undefined && existingDraft.initialQty.trim() !== ''
+        ? Math.max(0, Math.round(Number(existingDraft.initialQty) || 0))
+        : 0;
+    const machineObj = state.machines.find((m) => m.id === machineId);
+    const slotObj = machineObj?.slots.find((s) => s.slotIndex === slotIndex);
+    const currentDateProd = slotObj
+      ? resolveSlotHistoryForDate(slotObj, machineId, activeBranch.dailyRecords, dateStr)
+          .productName
+      : '';
+    const savedInit = getSlotDayLogs(machineId, slotIndex, val || currentDateProd).initialQty;
+    const shouldDeferSync =
+      panelTab === 'initial' && savedInit === 0 && draftInitNum === 0;
+
+    scheduleSlotSync(
+      machineId,
+      slotIndex,
+      {
+        productName: val,
+        ...(matchedPrice !== null ? { unitPrice: String(matchedPrice) } : {}),
+      },
+      { skipDebounce: shouldDeferSync }
+    );
   };
 
   const isQuadMachine = selectedMachine?.type === 'quad';
@@ -1785,6 +1846,13 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                     val
                                   )
                                 }
+                                onSelectSuggestion={(item) =>
+                                  handleSlotProductNameChange(
+                                    selectedMachine.id,
+                                    slot.slotIndex,
+                                    item
+                                  )
+                                }
                                 onBlurCommit={() =>
                                   flushSlotSync(selectedMachine.id, slot.slotIndex)
                                 }
@@ -2073,7 +2141,13 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                         selectedMachine.id,
                                         slot.slotIndex,
                                         { initialQty: raw },
-                                        { skipDebounce: raw === '' || raw === '0' }
+                                        {
+                                          skipDebounce:
+                                            raw === '' ||
+                                            (raw === '0' && item.saved.initialQty === 0),
+                                          immediate:
+                                            raw === '0' && item.saved.initialQty > 0,
+                                        }
                                       );
                                     }}
                                     onBlur={() =>
@@ -2382,6 +2456,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                             <ImeTextInput
                               value={productNameVal}
                               onChangeValue={handleLockerProductNameInput}
+                              onSelectSuggestion={handleLockerProductNameInput}
                               onBlurCommit={() =>
                                 flushSlotSync(selectedMachine.id, selectedSlot.slotIndex)
                               }
@@ -2758,7 +2833,13 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                         selectedMachine.id,
                                         selectedSlot.slotIndex,
                                         { initialQty: raw },
-                                        { skipDebounce: raw === '' || raw === '0' }
+                                        {
+                                          skipDebounce:
+                                            raw === '' ||
+                                            (raw === '0' && saved.initialQty === 0),
+                                          immediate:
+                                            raw === '0' && saved.initialQty > 0,
+                                        }
                                       );
                                     }}
                                     onBlur={() =>
@@ -2984,6 +3065,13 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                   selectedMachine.id,
                                   selectedSlot.slotIndex,
                                   val
+                                )
+                              }
+                              onSelectSuggestion={(item) =>
+                                handleSlotProductNameChange(
+                                  selectedMachine.id,
+                                  selectedSlot.slotIndex,
+                                  item
                                 )
                               }
                               onBlurCommit={() =>
@@ -3298,7 +3386,13 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                       selectedMachine.id,
                                       selectedSlot.slotIndex,
                                       { initialQty: raw },
-                                      { skipDebounce: raw === '' || raw === '0' }
+                                      {
+                                        skipDebounce:
+                                          raw === '' ||
+                                          (raw === '0' && singleComputed.saved.initialQty === 0),
+                                        immediate:
+                                          raw === '0' && singleComputed.saved.initialQty > 0,
+                                      }
                                     );
                                   }}
                                   onBlur={() =>

@@ -3,6 +3,7 @@ import React, { useEffect, useRef, useState } from 'react';
 interface ImeTextInputProps {
   value: string;
   onChangeValue: (next: string) => void;
+  onSelectSuggestion?: (item: string) => void;
   onBlurCommit?: (currentVal: string) => void;
   placeholder?: string;
   required?: boolean;
@@ -14,11 +15,13 @@ interface ImeTextInputProps {
 /**
  * Korean/CJK IME-safe controlled input.
  * Keeps local composition state intact while Hangul syllables are being composed,
- * preventing parent state / Firestore snapshot updates from interrupting IME input.
+ * preventing parent state / Firestore snapshot updates from interrupting IME input
+ * or wiping a freshly picked autocomplete suggestion back to "".
  */
 export const ImeTextInput: React.FC<ImeTextInputProps> = ({
   value,
   onChangeValue,
+  onSelectSuggestion,
   onBlurCommit,
   placeholder,
   required,
@@ -28,24 +31,33 @@ export const ImeTextInput: React.FC<ImeTextInputProps> = ({
 }) => {
   const [localValue, setLocalValue] = useState<string>(value);
   const [isFocused, setIsFocused] = useState<boolean>(false);
+  const [isDropdownOpen, setIsDropdownOpen] = useState<boolean>(false);
   const isComposingRef = useRef<boolean>(false);
+  const prevValueRef = useRef<string>(value);
+  const suppressSyncRef = useRef<boolean>(false);
 
   useEffect(() => {
-    if (!isComposingRef.current && !isFocused) {
+    const prevVal = prevValueRef.current;
+    prevValueRef.current = value;
+
+    if (isComposingRef.current) return;
+
+    // External reset only when parent genuinely transitioned from non-empty to empty
+    // (e.g. recall / form submit), never while typing/selecting into an already-empty field.
+    if (prevVal !== '' && value === '' && !suppressSyncRef.current) {
+      setLocalValue('');
+      return;
+    }
+
+    if (!isFocused && !suppressSyncRef.current) {
       setLocalValue(value);
     }
   }, [value, isFocused]);
 
-  // Also sync when value changes externally (e.g. form reset after submit -> '')
-  useEffect(() => {
-    if (!isComposingRef.current && value === '' && localValue !== '') {
-      setLocalValue('');
-    }
-  }, [value, localValue]);
-
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const next = e.target.value;
     setLocalValue(next);
+    setIsDropdownOpen(true);
     if (!isComposingRef.current) {
       onChangeValue(next);
     }
@@ -59,20 +71,42 @@ export const ImeTextInput: React.FC<ImeTextInputProps> = ({
     isComposingRef.current = false;
     const next = e.currentTarget.value;
     setLocalValue(next);
+    setIsDropdownOpen(true);
     onChangeValue(next);
+  };
+
+  const handleFocus = () => {
+    setIsFocused(true);
+    setIsDropdownOpen(true);
   };
 
   const handleBlur = () => {
     setIsFocused(false);
+    setIsDropdownOpen(false);
     isComposingRef.current = false;
-    if (localValue !== value) {
+    if (!suppressSyncRef.current && localValue !== value) {
       onChangeValue(localValue);
     }
     onBlurCommit?.(localValue);
   };
 
+  const handleSelectItem = (item: string) => {
+    isComposingRef.current = false;
+    suppressSyncRef.current = true;
+    setLocalValue(item);
+    setIsDropdownOpen(false);
+    if (onSelectSuggestion) {
+      onSelectSuggestion(item);
+    } else {
+      onChangeValue(item);
+    }
+    window.setTimeout(() => {
+      suppressSyncRef.current = false;
+    }, 0);
+  };
+
   const filteredSuggestions =
-    suggestions && isFocused
+    suggestions && isFocused && isDropdownOpen
       ? suggestions
           .filter((s) => {
             const q = localValue.trim().toLowerCase();
@@ -90,7 +124,15 @@ export const ImeTextInput: React.FC<ImeTextInputProps> = ({
         onChange={handleChange}
         onCompositionStart={handleCompositionStart}
         onCompositionEnd={handleCompositionEnd}
-        onFocus={() => setIsFocused(true)}
+        onFocus={handleFocus}
+        onMouseDown={() => {
+          if (isFocused) setIsDropdownOpen(true);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') {
+            setIsDropdownOpen(false);
+          }
+        }}
         onBlur={handleBlur}
         placeholder={placeholder}
         required={required}
@@ -108,9 +150,8 @@ export const ImeTextInput: React.FC<ImeTextInputProps> = ({
                 type="button"
                 onMouseDown={(e) => {
                   e.preventDefault();
-                  setLocalValue(item);
-                  onChangeValue(item);
-                  setIsFocused(false);
+                  e.stopPropagation();
+                  handleSelectItem(item);
                 }}
                 className="w-full px-3 py-1.5 text-left text-xs text-slate-800 hover:bg-blue-50 hover:text-blue-700 transition-colors cursor-pointer"
               >

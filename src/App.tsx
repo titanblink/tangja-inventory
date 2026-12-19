@@ -1464,10 +1464,12 @@ export default function App() {
         payload.initialQty !== undefined &&
         targetInitial === 0 &&
         !isNewInitialProductSwitch &&
+        !isProductSwitchOnDay &&
         isMatchingSlot(l) &&
         idx > lastCycleResetIdx &&
         l.type === 'initial' &&
-        !isAuditAdjustmentLog(l);
+        !isAuditAdjustmentLog(l) &&
+        (prevInitialQty > 0 || (Number(l.quantity) || 0) === 0);
       const removedExtraZeroInitialLogs = logs.some(
         (l, idx) => !isActiveCycleLog(l, idx) && isZeroInitialCleanupTarget(l, idx)
       );
