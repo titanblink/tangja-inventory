@@ -82,6 +82,9 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [unitPrice, setUnitPrice] = useState<string>('');
   const [manualVatMode, setManualVatMode] = useState<'excluded' | 'included'>('excluded');
   const [memo, setMemo] = useState<string>('');
+  const [isLockerPool, setIsLockerPool] = useState<boolean>(false);
+  const [isOpeningStock, setIsOpeningStock] = useState<boolean>(false);
+  const purchaseFormSectionRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (focusedDate) {
@@ -117,11 +120,19 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
   // Inventory & History Filters + Selection/Edit Modal
   const [stockSearch, setStockSearch] = useState<string>('');
-  const [stockFilter, setStockFilter] = useState<'all' | 'low-warehouse' | 'in-machine'>('all');
+  const [stockFilter, setStockFilter] = useState<
+    'all' | 'low-warehouse' | 'negative-warehouse' | 'in-machine' | 'locker-pool'
+  >('all');
   const [selectedProducts, setSelectedProducts] = useState<Set<string>>(() => new Set());
   const [confirmDeleteSelected, setConfirmDeleteSelected] = useState<boolean>(false);
   const [editModalOpen, setEditModalOpen] = useState<boolean>(false);
   const [editDrafts, setEditDrafts] = useState<ProductEditDraft[]>([]);
+  const [adjustTarget, setAdjustTarget] = useState<{
+    productName: string;
+    currentWarehouseQty: number;
+    unitPrice: number;
+  } | null>(null);
+  const [adjustQtyInput, setAdjustQtyInput] = useState<string>('0');
 
   const knownProducts = useMemo(() => getKnownProductNames(state), [state]);
   const { products, stores, totals } = useMemo(
@@ -189,6 +200,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         supplier: supplier.trim(),
         source: 'manual',
         memo: memo.trim() || undefined,
+        ...(isLockerPool ? { isLockerPool: true } : {}),
+        ...(isOpeningStock ? { isOpeningStock: true } : {}),
       },
     ]);
 
@@ -196,6 +209,59 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setQuantity('20');
     setUnitPrice('');
     setMemo('');
+    setIsLockerPool(false);
+    setIsOpeningStock(false);
+  };
+
+  const handlePrefillShortagePurchase = (product: {
+    productName: string;
+    warehouseQty: number;
+    latestUnitPrice: number;
+    isLockerPool?: boolean;
+  }) => {
+    const shortageQty = Math.max(1, Math.abs(Math.round(product.warehouseQty || 0)));
+    setInputMode('manual');
+    setDate(getTodayStr());
+    setProductName(product.productName);
+    setQuantity(String(shortageQty));
+    const vatIncPrice = Math.max(0, Math.round(product.latestUnitPrice || 0));
+    setUnitPrice(vatIncPrice > 0 ? String(vatIncPrice) : '');
+    setManualVatMode('included');
+    setIsLockerPool(Boolean(product.isLockerPool));
+    setIsOpeningStock(false);
+    setMemo('마이너스 재고 사입 보충');
+    window.setTimeout(() => {
+      purchaseFormSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 30);
+  };
+
+  const handleOpenAdjustModal = (product: {
+    productName: string;
+    warehouseQty: number;
+    latestUnitPrice: number;
+  }) => {
+    setAdjustTarget({
+      productName: product.productName,
+      currentWarehouseQty: Math.round(product.warehouseQty || 0),
+      unitPrice: Math.max(0, Math.round(product.latestUnitPrice || 0)),
+    });
+    setAdjustQtyInput('0');
+  };
+
+  const handleSubmitAdjustModal = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adjustTarget) return;
+    const targetQty = Math.round(Number(adjustQtyInput) || 0);
+    onEditInventoryProducts([
+      {
+        originalName: adjustTarget.productName,
+        nextName: adjustTarget.productName,
+        unitPrice: adjustTarget.unitPrice,
+        warehouseQty: targetQty,
+        isAdjustment: true,
+      },
+    ]);
+    setAdjustTarget(null);
   };
 
   const loadImageFile = (file: File) => {
@@ -594,9 +660,14 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             ? Math.round(resolvedTotalAmount / item.quantity)
             : item.unitPrice ?? 0;
 
+        const cleanItemName = item.productName.trim();
+        const matchedExisting = products.find(
+          (p) => p.productName.toLowerCase() === cleanItemName.toLowerCase()
+        );
+
         return {
           date: sanitizeIsoDate(scannedDate, getTodayStr()),
-          productName: item.productName.trim(),
+          productName: cleanItemName,
           quantity: item.quantity,
           unitPrice: resolvedUnitPrice,
           supplyAmount: resolvedSupplyAmount,
@@ -605,6 +676,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           vatIncluded: bulkVatMode === 'included',
           supplier: scannedSupplier.trim(),
           source: 'invoice-scan',
+          ...(matchedExisting?.isLockerPool ? { isLockerPool: true } : {}),
         };
       })
     );
@@ -631,11 +703,27 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       .filter(({ item }) => (!q ? true : item.productName.toLowerCase().includes(q)));
   }, [scannedItems, scannedSearch]);
 
+  const negativeWarehouseCount = useMemo(
+    () => products.filter((p) => p.warehouseQty < 0).length,
+    [products]
+  );
+
+  const actualTotalPurchasedAmount = useMemo(
+    () =>
+      state.purchases.reduce(
+        (acc, p) => (p.isOpeningStock === true ? acc : acc + resolvePurchaseAmounts(p).totalAmount),
+        0
+      ),
+    [state.purchases]
+  );
+
   const filteredProducts = useMemo(() => {
     const q = stockSearch.trim().toLowerCase();
     return products.filter((p) => {
       if (stockFilter === 'low-warehouse' && p.warehouseQty >= 10) return false;
+      if (stockFilter === 'negative-warehouse' && p.warehouseQty >= 0) return false;
       if (stockFilter === 'in-machine' && p.machineQty <= 0) return false;
+      if (stockFilter === 'locker-pool' && !p.isLockerPool) return false;
       if (q && !p.productName.toLowerCase().includes(q)) return false;
       return true;
     });
@@ -846,15 +934,20 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         allPurchases: [],
       };
 
-      entry.totalCount += 1;
-      entry.totalQty += qty;
-      entry.totalAmount += amt;
+      const isOpening = p.isOpeningStock === true;
       entry.allPurchases.push(p);
+      if (!isOpening) {
+        entry.totalCount += 1;
+        entry.totalQty += qty;
+        entry.totalAmount += amt;
+      }
       if (inMonth) {
-        entry.monthCount += 1;
-        entry.monthQty += qty;
-        entry.monthAmount += amt;
         entry.monthPurchases.push(p);
+        if (!isOpening) {
+          entry.monthCount += 1;
+          entry.monthQty += qty;
+          entry.monthAmount += amt;
+        }
       }
 
       map.set(key, entry);
@@ -953,7 +1046,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const focusedPurchaseTotal = useMemo(
     () =>
       purchaseHistory.reduce(
-        (acc, p) => acc + resolvePurchaseAmounts(p).totalAmount,
+        (acc, p) => (p.isOpeningStock === true ? acc : acc + resolvePurchaseAmounts(p).totalAmount),
         0
       ),
     [purchaseHistory]
@@ -1042,18 +1135,21 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               : '누적 총 사입액 (VAT포함 실지출)'}
           </p>
           <p className="mt-2 text-2xl font-bold text-rose-700 font-mono-num">
-            {formatKRW(focusedDate ? focusedPurchaseTotal : totals.totalPurchasedAmount)}
+            {formatKRW(focusedDate ? focusedPurchaseTotal : actualTotalPurchasedAmount)}
           </p>
           <p className="mt-1 text-xs text-slate-500 font-mono-num">
             {focusedDate
-              ? `${purchaseHistory.length}건 사입`
-              : `누적 사입 ${formatNumber(totals.totalPurchasedQty)}개`}
+              ? `${purchaseHistory.length}건 사입 (기초 재고 지출 제외)`
+              : `누적 사입 ${formatNumber(totals.totalPurchasedQty)}개 (기초 재고 지출 제외)`}
           </p>
         </div>
       </div>
 
       {/* Purchase Entry Section (Manual vs Invoice Scan) */}
-      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+      <section
+        ref={purchaseFormSectionRef}
+        className="bg-white border border-slate-200 rounded-xl overflow-hidden scroll-mt-20"
+      >
         <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="text-base font-semibold text-slate-900">사입 제품 등록</h2>
@@ -1126,17 +1222,32 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   value={productName}
                   onChangeValue={(val) => {
                     setProductName(val);
-                    if (!unitPrice) {
-                      const matched = products.find(
-                        (p) => p.productName.toLowerCase() === val.trim().toLowerCase()
-                      );
-                      if (matched && matched.latestUnitPrice > 0) {
-                        const suggested =
-                          manualVatMode === 'included'
-                            ? matched.latestUnitPrice
-                            : Math.round(matched.latestUnitPrice / 1.1);
-                        setUnitPrice(String(suggested));
-                      }
+                    const matched = products.find(
+                      (p) => p.productName.toLowerCase() === val.trim().toLowerCase()
+                    );
+                    if (matched?.isLockerPool) {
+                      setIsLockerPool(true);
+                    }
+                    if (!unitPrice && matched && matched.latestUnitPrice > 0) {
+                      const suggested =
+                        manualVatMode === 'included'
+                          ? matched.latestUnitPrice
+                          : Math.round(matched.latestUnitPrice / 1.1);
+                      setUnitPrice(String(suggested));
+                    }
+                  }}
+                  onSelectSuggestion={(item) => {
+                    setProductName(item);
+                    const matched = products.find(
+                      (p) => p.productName.toLowerCase() === item.trim().toLowerCase()
+                    );
+                    setIsLockerPool(Boolean(matched?.isLockerPool));
+                    if (!unitPrice && matched && matched.latestUnitPrice > 0) {
+                      const suggested =
+                        manualVatMode === 'included'
+                          ? matched.latestUnitPrice
+                          : Math.round(matched.latestUnitPrice / 1.1);
+                      setUnitPrice(String(suggested));
                     }
                   }}
                   suggestions={knownProducts}
@@ -1214,6 +1325,34 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     ariaLabel="사입 메모"
                     className="w-full px-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                   />
+                </div>
+                <label className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border border-pink-200 bg-pink-50/70 text-xs text-pink-900 cursor-pointer select-none hover:bg-pink-50 transition-colors">
+                  <input
+                    type="checkbox"
+                    checked={isLockerPool}
+                    onChange={(e) => setIsLockerPool(e.target.checked)}
+                    className="rounded border-pink-300 text-pink-600 focus:ring-pink-500 cursor-pointer"
+                  />
+                  <span className="font-semibold">관물대 공용 품목</span>
+                  <span className="text-[11px] text-pink-700/90">
+                    (가중평균 실단가 자동 적용)
+                  </span>
+                </label>
+                <div className="flex flex-col gap-1">
+                  <label className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-slate-50 text-xs text-slate-800 cursor-pointer select-none hover:bg-slate-100 transition-colors w-fit">
+                    <input
+                      type="checkbox"
+                      checked={isOpeningStock}
+                      onChange={(e) => setIsOpeningStock(e.target.checked)}
+                      className="rounded border-slate-400 text-slate-700 focus:ring-slate-500 cursor-pointer"
+                    />
+                    <span className="font-semibold">기초 재고 (도입 전 이월)</span>
+                  </label>
+                  {isOpeningStock && (
+                    <p className="text-[11px] text-slate-500 leading-snug max-w-md">
+                      현재 남아있는 수량과 개당 단가만 입력하세요. 재고와 향후 수익 원가에는 정상 반영되며, 당일/월별 사입 지출액에서는 제외됩니다.
+                    </p>
+                  )}
                 </div>
                 <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-slate-600">
                   <div>
@@ -1801,27 +1940,39 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               />
             </div>
 
-            <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+            <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
               {(
                 [
                   { id: 'all', label: '전체' },
                   { id: 'low-warehouse', label: '창고 부족(10개 미만)' },
+                  {
+                    id: 'negative-warehouse',
+                    label: `마이너스 재고(${negativeWarehouseCount})`,
+                  },
                   { id: 'in-machine', label: '기계 투입 중' },
+                  { id: 'locker-pool', label: '관물대 공용' },
                 ] as const
-              ).map((f) => (
-                <button
-                  key={f.id}
-                  type="button"
-                  onClick={() => setStockFilter(f.id)}
-                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                    stockFilter === f.id
-                      ? 'bg-white text-slate-900 shadow-xs font-semibold'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  {f.label}
-                </button>
-              ))}
+              ).map((f) => {
+                const isNeg = f.id === 'negative-warehouse';
+                return (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setStockFilter(f.id)}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                      stockFilter === f.id
+                        ? isNeg
+                          ? 'bg-rose-600 text-white shadow-xs font-semibold'
+                          : 'bg-white text-slate-900 shadow-xs font-semibold'
+                        : isNeg && negativeWarehouseCount > 0
+                          ? 'text-rose-700 font-semibold hover:bg-rose-50'
+                          : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>
@@ -1893,12 +2044,19 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                         />
                       </td>
                       <td className="py-2.5 px-3 font-medium text-slate-900">
-                        {p.productName}
-                        {p.warehouseQty < 10 && (
-                          <span className="ml-2 text-[11px] font-medium text-amber-700">
-                            보관 부족
-                          </span>
-                        )}
+                        <span className="inline-flex flex-wrap items-center gap-1.5">
+                          <span>{p.productName}</span>
+                          {p.isLockerPool && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-pink-50 text-pink-700 border border-pink-200 whitespace-nowrap">
+                              관물대 공용
+                            </span>
+                          )}
+                          {p.warehouseQty < 10 && (
+                            <span className="text-[11px] font-medium text-amber-700 whitespace-nowrap">
+                              보관 부족
+                            </span>
+                          )}
+                        </span>
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono-num text-slate-700 whitespace-nowrap">
                         <span className="font-medium text-slate-900">
@@ -1906,7 +2064,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                         </span>
                         {unitVatInc > 0 && (
                           <span className="block text-[10px] text-slate-400">
-                            (공급가 {formatKRW(unitSupply)} + VAT {formatKRW(unitVat)})
+                            {p.isLockerPool ? '가중평균 · ' : ''}(공급가 {formatKRW(unitSupply)} + VAT {formatKRW(unitVat)})
                           </span>
                         )}
                       </td>
@@ -1918,8 +2076,10 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono-num whitespace-nowrap">
                         <span
-                          className={`font-semibold ${
-                            p.warehouseQty < 0 ? 'text-rose-700' : 'text-slate-900'
+                          className={`${
+                            p.warehouseQty < 0
+                              ? 'font-bold text-rose-600'
+                              : 'font-semibold text-slate-900'
                           }`}
                         >
                           {formatNumber(p.warehouseQty)}개
@@ -1927,6 +2087,24 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                         <span className="block text-[11px] text-slate-500">
                           {formatKRW(p.warehouseAmount)}
                         </span>
+                        {p.warehouseQty < 0 && (
+                          <div className="mt-1 flex items-center justify-end gap-1 font-sans">
+                            <button
+                              type="button"
+                              onClick={() => handlePrefillShortagePurchase(p)}
+                              className="px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              + 사입 보충
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenAdjustModal(p)}
+                              className="px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              재고 보정
+                            </button>
+                          </div>
+                        )}
                       </td>
                       {stores.map((st) => {
                         const storeStock = p.machineQtyByStore[st.id] ?? {
@@ -2114,7 +2292,21 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     <tr key={p.id} className="hover:bg-slate-50/70">
                       <td className="py-2.5 px-4 font-mono-num text-slate-600">{p.date}</td>
                       <td className="py-2.5 px-3 text-slate-600">{p.supplier || '-'}</td>
-                      <td className="py-2.5 px-3 font-medium text-slate-900">{p.productName}</td>
+                      <td className="py-2.5 px-3 font-medium text-slate-900">
+                        <span className="inline-flex flex-wrap items-center gap-1.5">
+                          <span>{p.productName}</span>
+                          {p.isOpeningStock && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600 border border-slate-200 whitespace-nowrap">
+                              기초
+                            </span>
+                          )}
+                          {p.isLockerPool && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-pink-50 text-pink-700 border border-pink-200 whitespace-nowrap">
+                              공용
+                            </span>
+                          )}
+                        </span>
+                      </td>
                       <td className="py-2.5 px-3 text-slate-500">
                         {p.source === 'invoice-scan' ? '명세서 스캔' : '직접 입력'}
                       </td>
@@ -2378,7 +2570,14 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                                           {group.items.map(({ record, resolved }) => (
                                             <tr key={record.id} className="hover:bg-slate-50/70">
                                               <td className="py-2 px-4 font-medium text-slate-900">
-                                                <span>{record.productName}</span>
+                                                <span className="inline-flex flex-wrap items-center gap-1.5">
+                                                  <span>{record.productName}</span>
+                                                  {record.isOpeningStock && (
+                                                    <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600 border border-slate-200 whitespace-nowrap">
+                                                      기초
+                                                    </span>
+                                                  )}
+                                                </span>
                                                 <span className="ml-2 text-[11px] font-normal text-slate-400">
                                                   {record.source === 'invoice-scan'
                                                     ? '명세서 스캔'
@@ -2624,6 +2823,86 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               >
                 <Check className="w-3.5 h-3.5" />
                 <span>수정 저장</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Negative Stock Adjustment Modal ([재고 보정]) */}
+      {adjustTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="재고 보정"
+        >
+          <form
+            onSubmit={handleSubmitAdjustModal}
+            className="w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden"
+          >
+            <div className="px-5 py-4 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">보관 재고 오차 보정</h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  {adjustTarget.productName} · 현재 보관 재고{' '}
+                  <strong className="font-mono-num text-rose-600">
+                    {formatNumber(adjustTarget.currentWarehouseQty)}개
+                  </strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAdjustTarget(null)}
+                aria-label="닫기"
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <label className="text-xs font-semibold text-slate-700">
+                  목표 공용 창고 재고 수량
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    value={adjustQtyInput}
+                    onFocus={(e) => e.currentTarget.select()}
+                    onChange={(e) => setAdjustQtyInput(e.target.value)}
+                    className="w-24 px-3 py-1.5 text-right text-sm font-bold font-mono-num text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                  <span className="text-xs text-slate-600">개</span>
+                </div>
+              </div>
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                현재 수량과의 차이(
+                <strong className="font-mono-num text-slate-800">
+                  {(Math.round(Number(adjustQtyInput) || 0) - adjustTarget.currentWarehouseQty) >= 0
+                    ? `+${formatNumber(Math.round(Number(adjustQtyInput) || 0) - adjustTarget.currentWarehouseQty)}`
+                    : formatNumber(Math.round(Number(adjustQtyInput) || 0) - adjustTarget.currentWarehouseQty)}
+                  개
+                </strong>
+                )만큼 보정 기록을 남겨 <strong>[로그 기준 재고 재계산]</strong> 시에도 일치하도록 반영합니다. (사입 지출액 통계 제외)
+              </p>
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setAdjustTarget(null)}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer"
+              >
+                취소
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
+              >
+                보정 적용
               </button>
             </div>
           </form>

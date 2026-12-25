@@ -61,6 +61,7 @@ import {
   getSlotStockFromLogs,
   getTodayStr,
   isAuditAdjustmentLog,
+  isProductLockerPool,
   lookupProductUnitPrice,
   normalizeAppState,
   normalizeProductName,
@@ -1358,6 +1359,21 @@ export default function App() {
           : dateHistory.hasHistoryEntry
             ? dateHistory.parLevel
             : slot.parLevel;
+      const oldSlotAlias = (dateHistory.slotAlias || '').trim();
+      const hasExplicitAlias = payload.slotAlias !== undefined;
+      const nextSlotAlias = hasExplicitAlias
+        ? payload.slotAlias!.trim().slice(0, 60)
+        : isNewInitialProductSwitch
+          ? ''
+          : oldSlotAlias;
+
+      const withSlotAlias = (
+        entry: SlotProductHistoryEntry,
+        aliasVal: string
+      ): SlotProductHistoryEntry => {
+        const { slotAlias: _prevAlias, ...rest } = entry;
+        return aliasVal ? { ...rest, slotAlias: aliasVal } : rest;
+      };
 
       // Update date-scoped productHistory
       let nextHistory: SlotProductHistoryEntry[] = [...baseHistory];
@@ -1374,17 +1390,21 @@ export default function App() {
             productName: nextCleanName,
             unitPrice: resolvedUnitPrice,
             parLevel: nextParLevel,
+            ...(nextSlotAlias ? { slotAlias: nextSlotAlias } : {}),
           });
           nextHistory.sort((a, b) => a.startDate.localeCompare(b.startDate));
         } else if (dateHistory.entry) {
           nextHistory = nextHistory.map((h) =>
             h.id === dateHistory.entry!.id
-              ? {
-                  ...h,
-                  productName: nextCleanName,
-                  unitPrice: resolvedUnitPrice,
-                  parLevel: nextParLevel,
-                }
+              ? withSlotAlias(
+                  {
+                    ...h,
+                    productName: nextCleanName,
+                    unitPrice: resolvedUnitPrice,
+                    parLevel: nextParLevel,
+                  },
+                  nextSlotAlias
+                )
               : h
           );
         } else {
@@ -1398,12 +1418,15 @@ export default function App() {
           );
           const sameStartIdx = nextHistory.findIndex((h) => h.startDate === dateStr);
           if (sameStartIdx >= 0) {
-            nextHistory[sameStartIdx] = {
-              ...nextHistory[sameStartIdx],
-              productName: nextCleanName,
-              unitPrice: resolvedUnitPrice,
-              parLevel: nextParLevel,
-            };
+            nextHistory[sameStartIdx] = withSlotAlias(
+              {
+                ...nextHistory[sameStartIdx],
+                productName: nextCleanName,
+                unitPrice: resolvedUnitPrice,
+                parLevel: nextParLevel,
+              },
+              nextSlotAlias
+            );
           } else {
             const futureEntry = nextHistory.find((h) => h.startDate > dateStr);
             nextHistory.push({
@@ -1413,6 +1436,7 @@ export default function App() {
               productName: nextCleanName,
               unitPrice: resolvedUnitPrice,
               parLevel: nextParLevel,
+              ...(nextSlotAlias ? { slotAlias: nextSlotAlias } : {}),
             });
             nextHistory.sort((a, b) => a.startDate.localeCompare(b.startDate));
           }
@@ -1433,6 +1457,7 @@ export default function App() {
       const latestProductName = latestOpenEntry ? latestOpenEntry.productName : '';
       const latestUnitPrice = latestOpenEntry ? latestOpenEntry.unitPrice : 0;
       const latestParLevel = latestOpenEntry?.parLevel ?? nextParLevel;
+      const latestSlotAlias = latestOpenEntry ? (latestOpenEntry.slotAlias || '').trim() : '';
 
       const fullPrevLogMap = computeBranchSlotStockMap(branch);
       const fullCurrentSlotBalance = latestProductName
@@ -1442,10 +1467,12 @@ export default function App() {
       const nameChanged = nextCleanName !== oldSlotName;
       const priceChanged = resolvedUnitPrice !== (dateHistory.entry ? dateHistory.unitPrice : slot.unitPrice);
       const parChanged = nextParLevel !== (dateHistory.entry ? dateHistory.parLevel : slot.parLevel);
+      const aliasChanged = hasExplicitAlias && nextSlotAlias !== oldSlotAlias;
       const historyChanged =
         !Array.isArray(slot.productHistory) ||
         JSON.stringify(baseHistory) !== JSON.stringify(nextHistory);
       const slotQtyOutOfSync = fullCurrentSlotBalance !== (slot.quantity || 0);
+      const topAliasOutOfSync = latestSlotAlias !== (slot.slotAlias || '').trim();
       const hasQtyChange =
         deltaInitial !== 0 ||
         deltaSupply !== 0 ||
@@ -1459,30 +1486,16 @@ export default function App() {
         !nameChanged &&
         !priceChanged &&
         !parChanged &&
+        !aliasChanged &&
         !historyChanged &&
-        !slotQtyOutOfSync
+        !slotQtyOutOfSync &&
+        !topAliasOutOfSync
       ) {
         return prev;
       }
 
-      // Guard warehouse stock on positive delta (or product switch with active warehouse deductions)
-      const totalOutflowAfter = targetInitial + targetSupply + targetAuditInit;
-      const netWarehouseDelta = deltaInitial + deltaSupply + deltaAuditInit;
-      const { products } = computeInventorySummaries(prev);
-      const inv = resolvedName
-        ? products.find((p) => p.productName.toLowerCase() === resolvedName.toLowerCase())
-        : undefined;
-
-      if (inv !== undefined) {
-        const effectiveCheckDelta =
-          nameChanged && oldSlotName && resolvedName.toLowerCase() !== oldSlotName.toLowerCase()
-            ? totalOutflowAfter
-            : netWarehouseDelta;
-        if (effectiveCheckDelta > 0 && effectiveCheckDelta > inv.warehouseQty) {
-          blockedError = `보관 재고(${inv.warehouseQty.toLocaleString('ko-KR')}개)가 부족하여 반영할 수 없습니다.`;
-          return prev;
-        }
-      }
+      // Allow negative warehouse stock so field replenishment/initial setups save smoothly via 0.5s auto-save;
+      // shortages are surfaced as soft amber guidance and resolved in [사입·재고관리].
 
       const metrics = getSlotLiveMetrics(slot, dateStr);
       const effectiveStarting =
@@ -1775,6 +1788,7 @@ export default function App() {
               return {
                 ...s,
                 productName: latestProductName,
+                slotAlias: latestSlotAlias || undefined,
                 unitPrice: latestUnitPrice,
                 quantity: nextMachineStock,
                 parLevel: latestParLevel,
@@ -1789,6 +1803,7 @@ export default function App() {
             return {
               ...s,
               productName: latestProductName,
+              slotAlias: latestSlotAlias || undefined,
               unitPrice: latestUnitPrice,
               quantity: nextMachineStock,
               parLevel: latestParLevel,
@@ -1931,6 +1946,7 @@ export default function App() {
                 ? {
                     ...s,
                     productName: nextTopProductName,
+                    slotAlias: latestOpen ? latestOpen.slotAlias || undefined : undefined,
                     quantity: nextTopQty,
                     unitPrice: latestOpen ? latestOpen.unitPrice : 0,
                     salePrice: latestOpen ? s.salePrice : 0,
@@ -2014,23 +2030,32 @@ export default function App() {
         vatAmount: resolved.vatAmount,
         totalAmount: resolved.totalAmount,
         vatIncluded: resolved.vatIncluded,
+        ...(item.isLockerPool ? { isLockerPool: true } : {}),
+        ...(item.isOpeningStock ? { isOpeningStock: true } : {}),
         createdAt: nowIso,
       };
     });
-
-    const priceLookup = new Map<string, number>();
-    for (const c of created) {
-      if (c.unitPrice > 0) {
-        priceLookup.set(c.productName.toLowerCase(), c.unitPrice);
-      }
-    }
 
     const updatedMachinesToSync: Array<{ storeId: string; machine: MachineConfig }> = [];
 
     updateAppState((prev) => {
       const allStores = getAllStores(prev);
       const nextPurchases = [...prev.purchases, ...created];
+      const tempState: AppState = { ...prev, purchases: nextPurchases };
       const activeId = prev.activeStoreId || allStores[0]?.id || 'primary';
+
+      const priceLookup = new Map<string, number>();
+      const poolKeySet = new Set<string>();
+      for (const c of created) {
+        const key = normalizeProductName(c.productName).toLowerCase();
+        const effectivePrice = lookupProductUnitPrice(c.productName, tempState);
+        if (effectivePrice !== null && effectivePrice > 0) {
+          priceLookup.set(key, effectivePrice);
+        }
+        if (isProductLockerPool(c.productName, nextPurchases)) {
+          poolKeySet.add(key);
+        }
+      }
 
       const nextStores: StoreBranch[] = allStores.map((branch) => {
         const nextMachines = branch.machines.map((m) => {
@@ -2038,9 +2063,29 @@ export default function App() {
           const nextSlots = m.slots.map((s) => {
             const key = normalizeProductName(s.productName).toLowerCase();
             const newPrice = priceLookup.get(key);
-            if (newPrice !== undefined && newPrice > 0 && newPrice !== s.unitPrice) {
+            const isPool = poolKeySet.has(key);
+            const slotNeedsPrice =
+              newPrice !== undefined && newPrice > 0 && newPrice !== s.unitPrice;
+            const nextHistory =
+              isPool && newPrice !== undefined && newPrice > 0 && Array.isArray(s.productHistory)
+                ? s.productHistory.map((h) =>
+                    !h.endDate &&
+                    normalizeProductName(h.productName).toLowerCase() === key &&
+                    h.unitPrice !== newPrice
+                      ? { ...h, unitPrice: newPrice }
+                      : h
+                  )
+                : s.productHistory;
+            const historyChanged =
+              isPool && JSON.stringify(nextHistory) !== JSON.stringify(s.productHistory);
+
+            if (slotNeedsPrice || historyChanged) {
               changed = true;
-              return { ...s, unitPrice: newPrice };
+              return {
+                ...s,
+                ...(slotNeedsPrice ? { unitPrice: newPrice } : {}),
+                ...(historyChanged ? { productHistory: nextHistory } : {}),
+              };
             }
             return s;
           });
@@ -2082,20 +2127,77 @@ export default function App() {
   };
 
   const handleDeletePurchase = (purchaseId: string) => {
+    const updatedMachinesToSync: Array<{ storeId: string; machine: MachineConfig }> = [];
+
     updateAppState((prev) => {
+      const target = prev.purchases.find((p) => p.id === purchaseId);
       const nextPurchases = prev.purchases.filter((p) => p.id !== purchaseId);
-      const nextStores = getAllStores(prev).map((b) => ({
-        ...b,
-        purchases: nextPurchases,
-      }));
+      const tempState: AppState = { ...prev, purchases: nextPurchases };
+      const targetKey = target ? normalizeProductName(target.productName).toLowerCase() : '';
+      const shouldRepricePool =
+        Boolean(target && targetKey) &&
+        (target!.isLockerPool === true ||
+          isProductLockerPool(target!.productName, prev.purchases));
+      const recalculatedPrice =
+        shouldRepricePool && target
+          ? lookupProductUnitPrice(target.productName, tempState)
+          : null;
+
+      const allStores = getAllStores(prev);
+      const activeId = prev.activeStoreId || allStores[0]?.id || 'primary';
+      const nextStores: StoreBranch[] = allStores.map((b) => {
+        if (!shouldRepricePool || recalculatedPrice === null || recalculatedPrice <= 0) {
+          return { ...b, purchases: nextPurchases };
+        }
+        const nextMachines = b.machines.map((m) => {
+          let changed = false;
+          const nextSlots = m.slots.map((s) => {
+            const key = normalizeProductName(s.productName).toLowerCase();
+            const slotNeeds = key === targetKey && s.unitPrice !== recalculatedPrice;
+            const nextHistory = Array.isArray(s.productHistory)
+              ? s.productHistory.map((h) =>
+                  !h.endDate &&
+                  normalizeProductName(h.productName).toLowerCase() === targetKey &&
+                  h.unitPrice !== recalculatedPrice
+                    ? { ...h, unitPrice: recalculatedPrice }
+                    : h
+                )
+              : s.productHistory;
+            const historyChanged =
+              JSON.stringify(nextHistory) !== JSON.stringify(s.productHistory);
+            if (!slotNeeds && !historyChanged) return s;
+            changed = true;
+            return {
+              ...s,
+              ...(slotNeeds ? { unitPrice: recalculatedPrice } : {}),
+              productHistory: nextHistory,
+            };
+          });
+          if (!changed) return m;
+          const updated = { ...m, slots: nextSlots };
+          updatedMachinesToSync.push({ storeId: b.id, machine: updated });
+          return updated;
+        });
+        return {
+          ...b,
+          machines: nextMachines,
+          purchases: nextPurchases,
+        };
+      });
+
+      const activeBranch = nextStores.find((b) => b.id === activeId) ?? nextStores[0];
       return {
         ...prev,
         stores: nextStores,
+        machines: activeBranch.machines,
         purchases: nextPurchases,
       };
     });
     if (user) {
       deletePurchaseDoc(user.uid, purchaseId);
+      for (const entry of updatedMachinesToSync) {
+        syncMachineDoc(user.uid, entry.machine, entry.storeId);
+      }
     }
     showToast('공용 창고 사입 내역을 삭제했습니다.');
   };
@@ -2286,9 +2388,12 @@ export default function App() {
             vatAmount: adjVat,
             totalAmount: adjTotal,
             vatIncluded: true,
-            supplier: '재고 수정 보정',
+            supplier: edit.isAdjustment ? '재고 보정' : '재고 수정 보정',
             source: 'manual',
-            memo: '재고 수량 수정 (+)',
+            memo: edit.isAdjustment
+              ? `재고 오차 보정 (+${qtyDelta}개)`
+              : '재고 수량 수정 (+)',
+            ...(edit.isAdjustment ? { isOpeningStock: true } : {}),
             createdAt: new Date().toISOString(),
           };
           nextPurchases.push(adjPurchase);
@@ -2455,16 +2560,45 @@ export default function App() {
         const nextMachines = branch.machines.map((m) => {
           let machineChanged = false;
           const nextSlots = m.slots.map((s) => {
-            const nextHistory = syncSlotHistoryWithLogs(s, m.id, branch.dailyRecords);
-            const latestOpen = getLatestOpenHistoryEntry(nextHistory);
+            const syncedHistory = syncSlotHistoryWithLogs(s, m.id, branch.dailyRecords);
+            const rawLatestOpen = getLatestOpenHistoryEntry(syncedHistory);
             const nextProductName =
-              nextHistory.length > 0 ? (latestOpen ? latestOpen.productName : '') : s.productName;
+              syncedHistory.length > 0
+                ? rawLatestOpen
+                  ? rawLatestOpen.productName
+                  : ''
+                : s.productName;
+            const isPoolProduct =
+              Boolean(nextProductName.trim()) &&
+              isProductLockerPool(nextProductName, prev.purchases);
+            const poolAvgPrice = isPoolProduct
+              ? lookupProductUnitPrice(nextProductName, prev)
+              : null;
+            const nextHistory =
+              isPoolProduct && poolAvgPrice !== null && poolAvgPrice > 0 && rawLatestOpen
+                ? syncedHistory.map((h) =>
+                    h.id === rawLatestOpen.id ? { ...h, unitPrice: poolAvgPrice } : h
+                  )
+                : syncedHistory;
+            const latestOpen = getLatestOpenHistoryEntry(nextHistory);
             const nextUnitPrice =
-              nextHistory.length > 0 ? (latestOpen ? latestOpen.unitPrice : 0) : s.unitPrice;
+              isPoolProduct && poolAvgPrice !== null && poolAvgPrice > 0
+                ? poolAvgPrice
+                : nextHistory.length > 0
+                  ? latestOpen
+                    ? latestOpen.unitPrice
+                    : 0
+                  : s.unitPrice;
             const nextParLevel =
               latestOpen?.parLevel && latestOpen.parLevel > 0
                 ? latestOpen.parLevel
                 : s.parLevel;
+            const nextSlotAlias =
+              nextHistory.length > 0
+                ? latestOpen
+                  ? (latestOpen.slotAlias || '').trim()
+                  : ''
+                : (s.slotAlias || '').trim();
             const expectedQty = !nextProductName.trim()
               ? 0
               : getSlotStockFromLogs(slotStockMap, m.id, s.slotIndex, nextProductName);
@@ -2476,6 +2610,7 @@ export default function App() {
               nextProductName !== s.productName ||
               nextUnitPrice !== s.unitPrice ||
               nextParLevel !== s.parLevel ||
+              nextSlotAlias !== (s.slotAlias || '').trim() ||
               historyChanged;
 
             if (!slotChanged) {
@@ -2486,6 +2621,7 @@ export default function App() {
             return {
               ...s,
               productName: nextProductName,
+              slotAlias: nextSlotAlias || undefined,
               unitPrice: nextUnitPrice,
               quantity: expectedQty,
               parLevel: nextParLevel,
@@ -2848,19 +2984,7 @@ export default function App() {
           feedbackMsg = '먼저 제품명을 입력해 주세요.';
           return prev;
         }
-        const { products } = computeInventorySummaries(prev);
-        const inv = products.find(
-          (p) => p.productName.toLowerCase() === cleanName.toLowerCase()
-        );
-        const warehouseAvailable = inv?.warehouseQty ?? 0;
-        if (warehouseAvailable <= 0) {
-          feedbackMsg = '보관 재고(창고)가 부족하여 공급 수량을 늘릴 수 없습니다.';
-          return prev;
-        }
-        if (delta > warehouseAvailable) {
-          delta = warehouseAvailable;
-          feedbackMsg = `보관 재고(${warehouseAvailable}개) 한도까지 공급 수량을 조정했습니다.`;
-        }
+        // Negative warehouse stock is allowed; shortages are resolved in [사입·재고관리].
       }
 
       const fallbackPrice = lookupProductUnitPrice(cleanName, prev) ?? 0;
@@ -3022,18 +3146,7 @@ export default function App() {
         Math.round(Number(slot.unitPrice) || lookupProductUnitPrice(oldName, prev) || 0)
       );
 
-      // Compute available 보관 재고 (accounting for any returned oldQty if same product)
-      if (cleanNew && cleanSupplyQty > 0) {
-        const { products } = computeInventorySummaries(prev);
-        const inv = products.find((p) => p.productName.toLowerCase() === cleanNew.toLowerCase());
-        const baseWarehouse = inv?.warehouseQty ?? 0;
-        const extraSameProduct =
-          oldName && oldName.toLowerCase() === cleanNew.toLowerCase() ? oldQty : 0;
-        if (cleanSupplyQty > baseWarehouse + extraSameProduct) {
-          toastText = `보관 재고가 부족합니다. (현재 보관 재고: ${baseWarehouse + extraSameProduct}개)`;
-          return prev;
-        }
-      }
+      // Negative warehouse stock is allowed on product exchange; shortages are resolved in [사입·재고관리].
 
       const existingRecord = branch.dailyRecords[dateStr] ?? {
         date: dateStr,
@@ -3146,6 +3259,7 @@ export default function App() {
               return {
                 ...s,
                 productName: cleanNew,
+                slotAlias: undefined,
                 quantity: cleanNew ? cleanSupplyQty : 0,
                 unitPrice: resolvedNewUnitPrice,
                 salePrice: resolvedNewSalePrice,
@@ -3197,6 +3311,7 @@ export default function App() {
                 ? {
                     ...s,
                     productName: '',
+                    slotAlias: undefined,
                     quantity: 0,
                     unitPrice: 0,
                     salePrice: 0,
@@ -3234,6 +3349,7 @@ export default function App() {
             slots: m.slots.map((s) => ({
               ...s,
               productName: '',
+              slotAlias: undefined,
               quantity: 0,
               unitPrice: 0,
               salePrice: 0,
@@ -3426,16 +3542,9 @@ export default function App() {
             onUpdateMachine={handleUpdateMachine}
             onChangeMachineType={handleChangeMachineType}
             onAdjustMachineCount={handleAdjustMachineCount}
-            onUpdateMachineRevenue={handleUpdateMachineRevenue}
-            onPickSlot={handlePickSlot}
-            onSetSlotPicked={handleSetSlotTodayPicked}
-            onSetSlotSupplied={handleSetSlotTodaySupplied}
-            onQuickReplenishSlot={handleQuickReplenishSlot}
-            onExchangeSlotProduct={handleExchangeSlotProduct}
-            onResetSlot={handleResetSlot}
             onResetMachineSlots={handleResetMachineSlots}
-            onDeleteSupplyLog={handleDeleteSupplyLog}
-            onUpdateDailyNote={handleUpdateDailyNote}
+            onSyncSlotDailyEntry={handleSyncSlotDailyEntry}
+            onRecallSlotToWarehouse={handleRecallSlotToWarehouse}
           />
         )}
 

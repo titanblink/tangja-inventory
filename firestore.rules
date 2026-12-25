@@ -73,7 +73,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'ownerId', 'date', 'productName', 'quantity', 'unitPrice',
           'supplyAmount', 'vatAmount', 'totalAmount', 'vatIncluded',
-          'supplier', 'source', 'memo', 'createdAt'
+          'supplier', 'source', 'memo', 'isLockerPool', 'isOpeningStock', 'createdAt'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
@@ -88,6 +88,8 @@ service cloud.firestore {
         && data.supplier is string && data.supplier.size() <= 100
         && data.source in ['manual', 'invoice-scan']
         && data.memo is string && data.memo.size() <= 200
+        && (!('isLockerPool' in data) || data.isLockerPool is bool)
+        && (!('isOpeningStock' in data) || data.isOpeningStock is bool)
         && data.createdAt is timestamp;
     }
 
@@ -175,7 +177,7 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'date', 'productName', 'quantity', 'unitPrice',
             'supplyAmount', 'vatAmount', 'totalAmount', 'vatIncluded',
-            'supplier', 'memo'
+            'supplier', 'memo', 'isLockerPool', 'isOpeningStock'
           ]);
 
         allow delete: if isParentStoreOwner(storeId) && isValidId(purchaseId) && existing().ownerId == request.auth.uid;

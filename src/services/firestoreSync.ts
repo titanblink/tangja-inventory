@@ -70,8 +70,15 @@ function sanitizeSlot(s: MachineConfig['slots'][number]) {
           ...(h.parLevel !== undefined
             ? { parLevel: Math.max(0, Math.round(Number(h.parLevel) || 0)) }
             : {}),
+          ...(h.slotAlias && String(h.slotAlias).trim()
+            ? { slotAlias: String(h.slotAlias).trim().slice(0, 60) }
+            : {}),
         }))
     : undefined;
+  const cleanAlias =
+    typeof s.slotAlias === 'string' && s.slotAlias.trim()
+      ? s.slotAlias.trim().slice(0, 60)
+      : '';
   return {
     slotIndex: Math.round(Number(s.slotIndex) || 1),
     productName: String(s.productName || '').slice(0, 100),
@@ -83,6 +90,7 @@ function sanitizeSlot(s: MachineConfig['slots'][number]) {
     todayPicked: Math.max(0, Math.round(Number(s.todayPicked) || 0)),
     pickedDate: String(s.pickedDate || '').slice(0, 10),
     pickedHistory: cleanHistory,
+    ...(cleanAlias ? { slotAlias: cleanAlias } : {}),
     ...(cleanProductHistory !== undefined ? { productHistory: cleanProductHistory } : {}),
   };
 }
@@ -114,6 +122,8 @@ function sanitizePurchasePayload(uid: string, purchase: PurchaseRecord) {
     supplier: (purchase.supplier || '').trim().slice(0, 100),
     source: purchase.source,
     memo: (purchase.memo || '').trim().slice(0, 200),
+    isLockerPool: Boolean(purchase.isLockerPool),
+    isOpeningStock: Boolean(purchase.isOpeningStock),
     createdAt: serverTimestamp(),
   };
 }
@@ -441,6 +451,8 @@ export function subscribeStoreFromFirestore(
             supplier: String(data.supplier || ''),
             source: data.source === 'invoice-scan' ? 'invoice-scan' : 'manual',
             memo: data.memo ? String(data.memo) : undefined,
+            isLockerPool: data.isLockerPool === true ? true : undefined,
+            isOpeningStock: data.isOpeningStock === true ? true : undefined,
             createdAt: createdAtTs,
           };
         });
@@ -726,6 +738,8 @@ export async function updatePurchasesBatch(
           vatIncluded: Boolean(resolved.vatIncluded),
           supplier: (p.supplier || '').trim().slice(0, 100),
           memo: (p.memo || '').trim().slice(0, 200),
+          isLockerPool: Boolean(p.isLockerPool),
+          isOpeningStock: Boolean(p.isOpeningStock),
         });
       }
       await batch.commit();

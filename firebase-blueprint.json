@@ -64,7 +64,7 @@
         },
         "slots": {
           "type": "array",
-          "description": "Bounded list (<= 40) of machine slots including productName, quantity (machineStock), unitPrice, salePrice, parLevel, totalPicked, todayPicked, pickedDate, pickedHistory, and productHistory."
+          "description": "Bounded list (<= 40) of machine slots including productName, slotAlias, quantity (machineStock), unitPrice, salePrice, parLevel, totalPicked, todayPicked, pickedDate, pickedHistory, and productHistory."
         },
         "updatedAt": {
           "type": "string",
@@ -139,6 +139,14 @@
           "description": "Optional note.",
           "minLength": 0,
           "maxLength": 200
+        },
+        "isLockerPool": {
+          "type": "boolean",
+          "description": "Optional flag marking shared locker pool products that use weighted-average VAT-inclusive unit price."
+        },
+        "isOpeningStock": {
+          "type": "boolean",
+          "description": "Optional flag marking pre-adoption opening stock or count corrections included in inventory and COGS but excluded from purchase cash outlay totals."
         },
         "createdAt": {
           "type": "string",

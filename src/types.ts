@@ -7,6 +7,7 @@ export interface SlotProductHistoryEntry {
   productName: string;
   unitPrice: number;
   parLevel?: number;
+  slotAlias?: string; // 관물대 칸 표시용 별칭(선택)
 }
 
 export interface MachineSlot {
@@ -21,6 +22,7 @@ export interface MachineSlot {
   pickedDate?: string; // todayPicked 기준 날짜 (YYYY-MM-DD)
   pickedHistory?: Record<string, number>; // 날짜별(YYYY-MM-DD) 뽑힌 횟수 분리 저장
   productHistory?: SlotProductHistoryEntry[]; // 날짜별 제품명·세팅 이력
+  slotAlias?: string; // 관물대 칸 표시용 별칭(선택, 미입력 시 productName 표시)
 }
 
 export interface MachineConfig {
@@ -45,6 +47,8 @@ export interface PurchaseRecord {
   supplier: string;
   source: 'manual' | 'invoice-scan';
   memo?: string;
+  isLockerPool?: boolean; // 관물대 공용 풀 품목 여부 (가중평균 실단가 적용)
+  isOpeningStock?: boolean; // 기초 재고 (앱 도입 전 이월 / 단순 재고 보정 — 사입 지출액 통계 제외)
   createdAt: string;
 }
 
@@ -129,6 +133,7 @@ export interface ProductInventorySummary {
   combinedQty: number; // 보관 재고 + 전 매장 기계내재고 합계 (= 누적 사입 - 누적 배출)
   combinedAmount: number; // 창고 + 전 매장 기계 합계 금액
   lastPurchaseDate: string;
+  isLockerPool?: boolean; // 관물대 공용 풀 품목 여부
 }
 
 export interface MachineAnalytics {
@@ -206,6 +211,7 @@ export interface InventoryProductEdit {
   nextName: string;
   unitPrice: number;
   warehouseQty: number;
+  isAdjustment?: boolean; // true when triggered from [재고 보정] (marks adjustment purchase as non-cash opening stock)
 }
 
 export interface SlotDailyAutoSyncPayload {
@@ -223,6 +229,7 @@ export interface SlotDailyAutoSyncPayload {
   };
   dispenseQty?: number;
   parLevel?: number;
+  slotAlias?: string;
 }
 
 export interface AutoSyncResult {

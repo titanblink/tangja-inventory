@@ -376,9 +376,24 @@ export function zeroOutAppStateRecords(raw: AppState, preferredStoreId?: string)
   };
 }
 
+export function isProductLockerPool(
+  productName: string,
+  purchases: PurchaseRecord[]
+): boolean {
+  const key = normalizeProductName(productName).toLowerCase();
+  if (!key) return false;
+  return purchases.some(
+    (p) =>
+      p.isLockerPool === true &&
+      normalizeProductName(p.productName).toLowerCase() === key
+  );
+}
+
 /**
  * Finds the VAT-inclusive unit price for a given product name from the shared warehouse purchase records.
- * Prioritizes the most recent purchase date's unit price.
+ * - Normal products: uses the most recent purchase's VAT-inclusive unit price.
+ * - Locker pool products (`isLockerPool: true`): uses the weighted-average VAT-inclusive unit price
+ *   (cumulative totalAmount / cumulative quantity).
  */
 export function lookupProductUnitPrice(
   productName: string,
@@ -392,6 +407,19 @@ export function lookupProductUnitPrice(
     .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt));
 
   if (matching.length > 0) {
+    const isPool = matching.some((p) => p.isLockerPool === true);
+    if (isPool) {
+      let totalQty = 0;
+      let totalAmount = 0;
+      for (const p of matching) {
+        const resolved = resolvePurchaseAmounts(p);
+        totalQty += resolved.quantity;
+        totalAmount += resolved.totalAmount;
+      }
+      if (totalQty > 0) {
+        return Math.round(totalAmount / totalQty);
+      }
+    }
     return resolvePurchaseAmounts(matching[0]).unitPrice;
   }
 
@@ -791,7 +819,7 @@ export function computeDaySummary(date: string, state: AppState): DaySummary {
 
   let purchaseAmount = 0;
   for (const p of state.purchases) {
-    if (p.date === date) {
+    if (p.date === date && p.isOpeningStock !== true) {
       purchaseAmount += Number(p.totalAmount) || 0;
     }
   }
@@ -861,6 +889,75 @@ export function computeMonthSummary(yearMonth: string, state: AppState) {
   };
 }
 
+export interface MonthMachineStats {
+  revenue: number;
+  replenishAmount: number;
+  initialAmount: number;
+  inputCost: number;
+  profit: number;
+  marginPct: number;
+}
+
+/**
+ * Aggregates a calendar month's cumulative revenue, VAT-inclusive input cost
+ * (replenishment + net initial setting), profit, and margin percentage per machine.
+ */
+export function computeMonthMachineStats(
+  yearMonth: string,
+  dailyRecords: Record<string, DailyRecord>
+): Map<number, MonthMachineStats> {
+  const prefix = `${yearMonth}-`;
+  const acc = new Map<
+    number,
+    { revenue: number; replenishAmount: number; initialAmount: number }
+  >();
+
+  const ensure = (machineId: number) => {
+    let item = acc.get(machineId);
+    if (!item) {
+      item = { revenue: 0, replenishAmount: 0, initialAmount: 0 };
+      acc.set(machineId, item);
+    }
+    return item;
+  };
+
+  for (const [recDate, rec] of Object.entries(dailyRecords || {})) {
+    if (!recDate.startsWith(prefix) || !rec) continue;
+    for (const [mKey, val] of Object.entries(rec.machineRevenues || {})) {
+      const mId = Number(mKey);
+      if (!Number.isFinite(mId)) continue;
+      const rev = Number(val) || 0;
+      if (rev !== 0) {
+        ensure(mId).revenue += rev;
+      }
+    }
+    const daySup = computeDaySupplyByMachine(rec.supplyLogs || []);
+    for (const [mId, sup] of daySup.entries()) {
+      if (sup.replenishAmount !== 0 || sup.initialAmount !== 0) {
+        const entry = ensure(mId);
+        entry.replenishAmount += sup.replenishAmount;
+        entry.initialAmount += sup.initialAmount;
+      }
+    }
+  }
+
+  const result = new Map<number, MonthMachineStats>();
+  for (const [mId, raw] of acc.entries()) {
+    const inputCost = raw.replenishAmount + raw.initialAmount;
+    const profit = raw.revenue - inputCost;
+    const marginPct = raw.revenue > 0 ? (profit / raw.revenue) * 100 : 0;
+    result.set(mId, {
+      revenue: raw.revenue,
+      replenishAmount: raw.replenishAmount,
+      initialAmount: raw.initialAmount,
+      inputCost,
+      profit,
+      marginPct,
+    });
+  }
+  return result;
+}
+
 export function computeAllTimeCashflow(state: AppState) {
   let totalRevenue = 0;
   let totalReplenishCost = 0;
@@ -879,7 +976,9 @@ export function computeAllTimeCashflow(state: AppState) {
 
   let totalPurchase = 0;
   for (const p of state.purchases) {
-    totalPurchase += Number(p.totalAmount) || 0;
+    if (p.isOpeningStock !== true) {
+      totalPurchase += Number(p.totalAmount) || 0;
+    }
   }
 
   return {
@@ -1065,9 +1164,20 @@ export function syncSlotHistoryWithLogs(
       matched?.parLevel !== undefined && Number(matched.parLevel) > 0
         ? Math.max(0, Math.round(Number(matched.parLevel) || 0))
         : Math.max(0, Math.round(Number(slot.parLevel) || 0));
+    const resolvedAlias =
+      matched?.slotAlias && matched.slotAlias.trim()
+        ? matched.slotAlias.trim()
+        : !entry.endDate &&
+            slot.slotAlias &&
+            slot.slotAlias.trim() &&
+            normalizeProductName(slot.productName).toLowerCase() ===
+              entry.productName.toLowerCase()
+          ? slot.slotAlias.trim()
+          : '';
     return {
       ...entry,
       parLevel: resolvedPar,
+      ...(resolvedAlias ? { slotAlias: resolvedAlias } : {}),
     };
   });
 
@@ -1152,6 +1262,7 @@ export function resolveSlotHistoryForDate(
   productName: string;
   unitPrice: number;
   parLevel: number;
+  slotAlias: string;
   startDate: string;
   hasHistoryEntry: boolean;
 } {
@@ -1182,6 +1293,38 @@ export function resolveSlotHistoryForDate(
       }
     }
     return Math.max(0, Math.round(Number(slot.parLevel) || 0));
+  };
+
+  const resolveSlotAlias = (
+    productName: string,
+    matchedStored?: SlotProductHistoryEntry | null
+  ): string => {
+    if (matchedStored) {
+      return (matchedStored.slotAlias || '').trim();
+    }
+    const cleanKey = normalizeProductName(productName).toLowerCase();
+    if (cleanKey) {
+      for (let i = storedEntries.length - 1; i >= 0; i--) {
+        const e = storedEntries[i];
+        if (
+          normalizeProductName(e.productName).toLowerCase() === cleanKey &&
+          !e.endDate &&
+          e.slotAlias &&
+          e.slotAlias.trim()
+        ) {
+          return e.slotAlias.trim();
+        }
+      }
+      if (
+        slot.slotAlias &&
+        slot.slotAlias.trim() &&
+        normalizeProductName(slot.productName).toLowerCase() === cleanKey &&
+        storedEntries.length === 0
+      ) {
+        return slot.slotAlias.trim();
+      }
+    }
+    return '';
   };
 
   // 1. Highest priority: direct non-audit [초기] log recorded on `dateStr` (after last recall/return in chronological order)
@@ -1237,6 +1380,7 @@ export function resolveSlotHistoryForDate(
             ? Math.max(0, Math.round(Number(matchedStored.unitPrice) || 0))
             : 0,
       parLevel: resolveParLevel(directName, matchedStored),
+      slotAlias: resolveSlotAlias(directName, matchedStored),
       startDate: matchedStored?.startDate || dateStr,
       hasHistoryEntry: true,
     };
@@ -1251,48 +1395,28 @@ export function resolveSlotHistoryForDate(
   const logActive = logMatching.length > 0 ? logMatching[logMatching.length - 1] : null;
 
   if (logActive) {
-    const stockAsOfDate = computeSingleSlotProductStockAsOf(
-      machineId,
-      slot.slotIndex,
-      logActive.productName,
-      dailyRecords,
-      dateStr
-    );
-    const isExplicitlyClearedEmpty =
-      stockAsOfDate <= 0 &&
-      Array.isArray(slot.productHistory) &&
-      slot.productHistory.some(
-        (ex) =>
-          ex.endDate &&
-          ex.endDate <= dateStr &&
-          ex.startDate <= logActive.startDate &&
-          normalizeProductName(ex.productName).toLowerCase() ===
-            logActive.productName.toLowerCase()
-      );
+    const matchedStored =
+      storedActive &&
+      normalizeProductName(storedActive.productName).toLowerCase() ===
+        logActive.productName.toLowerCase()
+        ? storedActive
+        : storedMatching.find(
+            (e) =>
+              normalizeProductName(e.productName).toLowerCase() ===
+              logActive.productName.toLowerCase()
+          ) ?? null;
 
-    if (!isExplicitlyClearedEmpty) {
-      const matchedStored =
-        storedActive &&
-        normalizeProductName(storedActive.productName).toLowerCase() ===
-          logActive.productName.toLowerCase()
-          ? storedActive
-          : storedMatching.find(
-              (e) =>
-                normalizeProductName(e.productName).toLowerCase() ===
-                logActive.productName.toLowerCase()
-            ) ?? null;
-
-      return {
-        entry: matchedStored,
-        productName: logActive.productName,
-        unitPrice:
-          Math.max(0, Math.round(Number(logActive.unitPrice) || 0)) ||
-          (matchedStored ? Math.max(0, Math.round(Number(matchedStored.unitPrice) || 0)) : 0),
-        parLevel: resolveParLevel(logActive.productName, matchedStored),
-        startDate: logActive.startDate,
-        hasHistoryEntry: true,
-      };
-    }
+    return {
+      entry: matchedStored,
+      productName: logActive.productName,
+      unitPrice:
+        Math.max(0, Math.round(Number(logActive.unitPrice) || 0)) ||
+        (matchedStored ? Math.max(0, Math.round(Number(matchedStored.unitPrice) || 0)) : 0),
+      parLevel: resolveParLevel(logActive.productName, matchedStored),
+      slotAlias: resolveSlotAlias(logActive.productName, matchedStored),
+      startDate: logActive.startDate,
+      hasHistoryEntry: true,
+    };
   }
 
   // 3. If logs exist up to `dateStr` and explicitly ended in a recall with no later product, keep slot empty
@@ -1305,6 +1429,7 @@ export function resolveSlotHistoryForDate(
       productName: '',
       unitPrice: 0,
       parLevel: 0,
+      slotAlias: '',
       startDate: '',
       hasHistoryEntry: false,
     };
@@ -1317,6 +1442,7 @@ export function resolveSlotHistoryForDate(
       productName: storedActive.productName,
       unitPrice: Math.max(0, Math.round(Number(storedActive.unitPrice) || 0)),
       parLevel: resolveParLevel(storedActive.productName, storedActive),
+      slotAlias: resolveSlotAlias(storedActive.productName, storedActive),
       startDate: storedActive.startDate,
       hasHistoryEntry: true,
     };
@@ -1327,9 +1453,153 @@ export function resolveSlotHistoryForDate(
     productName: '',
     unitPrice: 0,
     parLevel: 0,
+    slotAlias: '',
     startDate: '',
     hasHistoryEntry: false,
   };
+}
+
+export function getPreviousDateStr(dateStr: string): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (!Number.isFinite(y) || !Number.isFinite(m) || !Number.isFinite(d)) return dateStr;
+  const dt = new Date(y, m - 1, d - 1);
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(
+    dt.getDate()
+  ).padStart(2, '0')}`;
+}
+
+export interface UnifiedSlotCarryover {
+  productName: string;
+  unitPrice: number;
+  parLevel: number;
+  slotAlias: string;
+  startDate: string;
+  hasHistoryEntry: boolean;
+  previousClosingStock: number;
+  currentLogStock: number;
+  hasDayLogs: boolean;
+  isAutoHealedFromPrev: boolean;
+}
+
+/**
+ * Single unified carryover resolver shared across 1종 · 4종 · 회전판 · 40칸 관물대:
+ * - Ignores empty Firestore slot snapshots whenever logs exist on or before `dateStr`.
+ * - Chronologically orders same-day [회수] before [초기] so the latest setup wins.
+ * - Flags slots that were auto-healed from D-1 because the stored snapshot was blank/0.
+ */
+export function getUnifiedSlotCarryoverForDate(
+  slot: MachineSlot,
+  machineId: number,
+  dailyRecords: Record<string, DailyRecord>,
+  dateStr: string,
+  stockMapAsOfDate: Map<string, BranchSlotStockState>,
+  stockMapPrevDate: Map<string, BranchSlotStockState>
+): UnifiedSlotCarryover {
+  const resolved = resolveSlotHistoryForDate(slot, machineId, dailyRecords, dateStr);
+  const cleanName = normalizeProductName(resolved.productName);
+  const dayLogs = dailyRecords?.[dateStr]?.supplyLogs ?? [];
+  const hasDayLogs = dayLogs.some(
+    (l) => l.machineId === machineId && l.slotIndex === slot.slotIndex
+  );
+  const previousClosingStock = cleanName
+    ? getSlotStockFromLogs(stockMapPrevDate, machineId, slot.slotIndex, cleanName)
+    : 0;
+  const currentLogStock = cleanName
+    ? getSlotStockFromLogs(stockMapAsOfDate, machineId, slot.slotIndex, cleanName)
+    : 0;
+
+  // Detect stale/blank stored slot snapshot while previous day had live carried-over stock
+  const storedName = normalizeProductName(slot.productName || '');
+  const storedQty = Math.max(0, Math.round(Number(slot.quantity) || 0));
+  const storedHistoryCoversDate =
+    Array.isArray(slot.productHistory) &&
+    slot.productHistory.some(
+      (h) =>
+        h.startDate <= dateStr &&
+        (!h.endDate || dateStr < h.endDate) &&
+        normalizeProductName(h.productName).toLowerCase() === cleanName.toLowerCase()
+    );
+  const hasLaterHistoryEnd =
+    Array.isArray(slot.productHistory) &&
+    slot.productHistory.some(
+      (h) =>
+        h.startDate <= dateStr &&
+        Boolean(h.endDate) &&
+        (h.endDate as string) > dateStr &&
+        normalizeProductName(h.productName).toLowerCase() === cleanName.toLowerCase()
+    );
+  const isStoredBlankOrStale =
+    !hasLaterHistoryEnd &&
+    (!storedName ||
+      storedQty <= 0 ||
+      (Array.isArray(slot.productHistory) && !storedHistoryCoversDate));
+
+  const isAutoHealedFromPrev =
+    !hasDayLogs &&
+    Boolean(cleanName) &&
+    resolved.startDate < dateStr &&
+    previousClosingStock > 0 &&
+    isStoredBlankOrStale;
+
+  return {
+    productName: resolved.productName,
+    unitPrice: resolved.unitPrice,
+    parLevel: resolved.parLevel,
+    slotAlias: resolved.slotAlias,
+    startDate: resolved.startDate,
+    hasHistoryEntry: resolved.hasHistoryEntry,
+    previousClosingStock,
+    currentLogStock,
+    hasDayLogs,
+    isAutoHealedFromPrev,
+  };
+}
+
+export interface AutoHealedCarryoverSlot {
+  machineId: number;
+  machineName: string;
+  slotIndex: number;
+  productName: string;
+  qty: number;
+  label: string;
+}
+
+export function detectAutoHealedCarryoverSlots(
+  branch: StoreBranch,
+  dateStr: string
+): AutoHealedCarryoverSlot[] {
+  const prevDateStr = getPreviousDateStr(dateStr);
+  const stockMapAsOfDate = computeBranchSlotStockMap(branch, dateStr);
+  const stockMapPrevDate = computeBranchSlotStockMap(branch, prevDateStr);
+  const healed: AutoHealedCarryoverSlot[] = [];
+
+  for (const m of branch.machines) {
+    if (!m.active) continue;
+    for (const s of m.slots) {
+      const info = getUnifiedSlotCarryoverForDate(
+        s,
+        m.id,
+        branch.dailyRecords,
+        dateStr,
+        stockMapAsOfDate,
+        stockMapPrevDate
+      );
+      if (info.isAutoHealedFromPrev) {
+        healed.push({
+          machineId: m.id,
+          machineName: formatMachineLabel(m),
+          slotIndex: s.slotIndex,
+          productName: info.productName,
+          qty: info.previousClosingStock,
+          label: `${m.id}번-${s.slotIndex}칸`,
+        });
+      }
+    }
+  }
+
+  return healed.sort((a, b) =>
+    a.machineId !== b.machineId ? a.machineId - b.machineId : a.slotIndex - b.slotIndex
+  );
 }
 
 export function getLatestOpenHistoryEntry(
@@ -1503,6 +1773,7 @@ export function computeInventorySummaries(state: AppState): {
     totalSuppliedQty: number;
     totalDispensedQty: number;
     storeMachineQty: Record<string, number>;
+    isLockerPool: boolean;
   }
 
   const allStores = getAllStores(state);
@@ -1523,6 +1794,7 @@ export function computeInventorySummaries(state: AppState): {
         totalSuppliedQty: 0,
         totalDispensedQty: 0,
         storeMachineQty: {},
+        isLockerPool: false,
       };
       map.set(key, item);
     }
@@ -1541,6 +1813,9 @@ export function computeInventorySummaries(state: AppState): {
     acc.totalPurchasedAmount += resolved.totalAmount;
     acc.latestUnitPrice = resolved.unitPrice || acc.latestUnitPrice;
     acc.latestDate = p.date;
+    if (p.isLockerPool === true) {
+      acc.isLockerPool = true;
+    }
   }
 
   // 2. Daily supply / dispense / return / recall logs across ALL stores
@@ -1636,7 +1911,13 @@ export function computeInventorySummaries(state: AppState): {
       acc.totalPurchasedQty > 0
         ? Math.round(acc.totalPurchasedAmount / acc.totalPurchasedQty)
         : acc.latestUnitPrice;
-    const valuationPrice = acc.latestUnitPrice > 0 ? acc.latestUnitPrice : avgUnitPrice;
+    const valuationPrice = acc.isLockerPool
+      ? avgUnitPrice > 0
+        ? avgUnitPrice
+        : acc.latestUnitPrice
+      : acc.latestUnitPrice > 0
+        ? acc.latestUnitPrice
+        : avgUnitPrice;
 
     const warehouseQty = acc.totalPurchasedQty - acc.totalSuppliedQty;
     const warehouseAmount = warehouseQty * valuationPrice;
@@ -1692,6 +1973,7 @@ export function computeInventorySummaries(state: AppState): {
       combinedQty,
       combinedAmount,
       lastPurchaseDate: acc.latestDate,
+      isLockerPool: acc.isLockerPool,
     });
   }
 

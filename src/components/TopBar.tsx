@@ -27,7 +27,7 @@ interface TopBarProps {
 
 const NAV_ITEMS: { id: AppTab; label: string }[] = [
   { id: 'diary', label: '월별 다이어리' },
-  { id: 'machines', label: '기계 관리' },
+  { id: 'machines', label: '현장 보충 · 기계' },
   { id: 'inventory', label: '사입 · 재고관리' },
   { id: 'analytics', label: '수익 · 보충 분석' },
 ];

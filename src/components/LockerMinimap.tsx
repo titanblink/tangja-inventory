@@ -5,6 +5,7 @@ export type LockerZoneFilter = 'all' | 'left' | 'center' | 'right';
 export interface LockerMinimapSlotItem {
   slotIndex: number;
   productName: string;
+  slotAlias?: string;
   qty: number;
   isSettledToday: boolean;
 }
@@ -153,6 +154,9 @@ const LockerSlotCell: React.FC<SlotCellProps> = ({
 }) => {
   const hasStock = item.qty > 0;
   const cleanName = item.productName.trim();
+  const cleanAlias = (item.slotAlias || '').trim();
+  const displayLabel = cleanAlias || cleanName;
+  const hasDistinctAlias = Boolean(cleanAlias && cleanName && cleanAlias !== cleanName);
 
   const surfaceClass = isSelected
     ? 'bg-sky-50 border-2 border-blue-600 shadow-[0_0_0_2px_rgba(37,99,235,0.16)] z-10'
@@ -161,7 +165,17 @@ const LockerSlotCell: React.FC<SlotCellProps> = ({
       : 'bg-gradient-to-b from-pink-50/45 to-slate-100/70 border border-dashed border-pink-300/90 hover:border-pink-400 hover:bg-rose-50/70';
 
   const statusText = hasStock ? '제품 있음' : '비어 있음';
-  const ariaLabel = `${item.slotIndex}번 칸 ${cleanName ? cleanName + ', ' : ''}${item.qty}개, ${statusText}${item.isSettledToday ? ', 정산 완료' : ''}`;
+  const nameSummary = hasDistinctAlias
+    ? `${cleanAlias} (원본: ${cleanName})`
+    : displayLabel;
+  const ariaLabel = `${item.slotIndex}번 칸 ${nameSummary ? nameSummary + ', ' : ''}${item.qty}개, ${statusText}${item.isSettledToday ? ', 정산 완료' : ''}`;
+  const titleText = `${item.slotIndex}번${
+    hasDistinctAlias
+      ? ` · ${cleanAlias} (${cleanName})`
+      : displayLabel
+        ? ` · ${displayLabel}`
+        : ''
+  } (${item.qty}개)`;
 
   return (
     <button
@@ -169,7 +183,7 @@ const LockerSlotCell: React.FC<SlotCellProps> = ({
       onClick={() => onSelect(item.slotIndex)}
       aria-pressed={isSelected}
       aria-label={ariaLabel}
-      title={`${item.slotIndex}번${cleanName ? ` · ${cleanName}` : ''} (${item.qty}개)`}
+      title={titleText}
       className={`relative flex flex-col justify-between text-left rounded-lg transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 overflow-hidden min-w-0 ${surfaceClass} ${
         compact ? 'p-1' : 'p-1.5 sm:p-2'
       } ${sizeClass}`}
@@ -197,9 +211,9 @@ const LockerSlotCell: React.FC<SlotCellProps> = ({
         )}
       </div>
 
-      {/* Center: clean product name only (no images/icons) */}
-      <div className="w-full my-0.5 min-h-[14px] flex items-center">
-        {cleanName && (
+      {/* Center: slot alias (preferred) or product name */}
+      <div className="w-full my-0.5 min-h-[14px] flex flex-col justify-center">
+        {displayLabel && (
           <span
             className={`w-full leading-[1.15] break-all line-clamp-2 ${
               compact ? 'text-[9px]' : 'text-[11px]'
@@ -211,7 +225,12 @@ const LockerSlotCell: React.FC<SlotCellProps> = ({
                   : 'text-slate-400'
             }`}
           >
-            {cleanName}
+            {displayLabel}
+          </span>
+        )}
+        {!compact && hasDistinctAlias && (
+          <span className="w-full text-[9px] leading-tight text-slate-400 truncate mt-0.5">
+            ({cleanName})
           </span>
         )}
       </div>
