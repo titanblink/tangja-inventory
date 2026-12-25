@@ -1742,6 +1742,35 @@ export function getSlotStockFromLogs(
   return 0;
 }
 
+export const LOW_WAREHOUSE_STOCK_THRESHOLD = 5;
+
+export type WarehouseStockAlertStatus = 'negative' | 'empty' | 'low' | 'normal';
+
+export interface WarehouseStockAlert {
+  status: WarehouseStockAlertStatus;
+  isLow: boolean;
+  label: string | null;
+}
+
+/**
+ * Single source of truth for warehouse low-stock badge & filter classification.
+ * Derived strictly from live `warehouseQty` only — never fixed by slot history
+ * (e.g., locker slot 18-5) or locker-pool flags.
+ */
+export function getWarehouseStockAlert(warehouseQty: number): WarehouseStockAlert {
+  const qty = Math.round(Number(warehouseQty) || 0);
+  if (qty < 0) {
+    return { status: 'negative', isLow: true, label: null };
+  }
+  if (qty === 0) {
+    return { status: 'empty', isLow: true, label: '보관 소진' };
+  }
+  if (qty < LOW_WAREHOUSE_STOCK_THRESHOLD) {
+    return { status: 'low', isLow: true, label: '보관 부족' };
+  }
+  return { status: 'normal', isLow: false, label: null };
+}
+
 /**
  * Computes per-product inventory strictly enforcing the accounting identity:
  * - 보관 재고(공용 창고) = 누적 사입 - 전 매장 순투입(초기 + 보충 - 회수/반납)

@@ -60,6 +60,7 @@ import {
   getSlotLiveMetrics,
   getSlotStockFromLogs,
   getTodayStr,
+  getWarehouseStockAlert,
   isAuditAdjustmentLog,
   isProductLockerPool,
   lookupProductUnitPrice,
@@ -2548,6 +2549,8 @@ export default function App() {
   const handleRecalculateInventoryFromLogs = () => {
     const machinesToSyncByStore = new Map<string, MachineConfig[]>();
     let correctedSlots = 0;
+    let lowBadgeCount = 0;
+    let negativeBadgeCount = 0;
 
     updateAppState((prev) => {
       const allStores = getAllStores(prev);
@@ -2646,17 +2649,29 @@ export default function App() {
       });
 
       if (correctedSlots === 0) {
+        const evalProducts = computeInventorySummaries(prev).products;
+        lowBadgeCount = evalProducts.filter((p) => getWarehouseStockAlert(p.warehouseQty).isLow).length;
+        negativeBadgeCount = evalProducts.filter(
+          (p) => getWarehouseStockAlert(p.warehouseQty).status === 'negative'
+        ).length;
         return prev;
       }
 
       const activeBranch =
         nextStores.find((b) => b.id === activeId) ?? nextStores[0];
 
-      return {
+      const nextState: AppState = {
         ...prev,
         stores: nextStores,
         machines: activeBranch.machines,
       };
+      const evalProducts = computeInventorySummaries(nextState).products;
+      lowBadgeCount = evalProducts.filter((p) => getWarehouseStockAlert(p.warehouseQty).isLow).length;
+      negativeBadgeCount = evalProducts.filter(
+        (p) => getWarehouseStockAlert(p.warehouseQty).status === 'negative'
+      ).length;
+
+      return nextState;
     });
 
     if (user && machinesToSyncByStore.size > 0) {
@@ -2665,12 +2680,17 @@ export default function App() {
       }
     }
 
+    const badgeSummary = `창고 부족 ${lowBadgeCount}종${
+      negativeBadgeCount > 0 ? ` · 마이너스 ${negativeBadgeCount}종` : ''
+    }`;
     if (correctedSlots > 0) {
       showToast(
-        `입출고 로그 기준으로 ${correctedSlots}개 슬롯의 날짜별 제품 이력과 기계 내 재고를 재계산하여 동기화했습니다.`
+        `입출고 로그 기준으로 ${correctedSlots}개 슬롯과 경고 뱃지를 재계산해 동기화했습니다. (${badgeSummary})`
       );
     } else {
-      showToast('모든 매장의 제품 이력과 기계 내 재고가 이미 입출고 로그와 정확히 일치합니다.');
+      showToast(
+        `모든 매장의 제품 이력·재고·경고 뱃지가 입출고 로그와 일치합니다. (${badgeSummary})`
+      );
     }
   };
 

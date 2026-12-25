@@ -23,11 +23,13 @@ import type {
   ScannedInvoiceResult,
 } from '../types';
 import {
+  LOW_WAREHOUSE_STOCK_THRESHOLD,
   computeInventorySummaries,
   formatKRW,
   formatNumber,
   getKnownProductNames,
   getTodayStr,
+  getWarehouseStockAlert,
   resolvePurchaseAmounts,
 } from '../utils/calculations';
 import { normalizeNumericField, sanitizeIsoDate } from '../utils/invoiceParser';
@@ -704,7 +706,14 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   }, [scannedItems, scannedSearch]);
 
   const negativeWarehouseCount = useMemo(
-    () => products.filter((p) => p.warehouseQty < 0).length,
+    () =>
+      products.filter((p) => getWarehouseStockAlert(p.warehouseQty).status === 'negative')
+        .length,
+    [products]
+  );
+
+  const lowWarehouseCount = useMemo(
+    () => products.filter((p) => getWarehouseStockAlert(p.warehouseQty).isLow).length,
     [products]
   );
 
@@ -720,8 +729,9 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const filteredProducts = useMemo(() => {
     const q = stockSearch.trim().toLowerCase();
     return products.filter((p) => {
-      if (stockFilter === 'low-warehouse' && p.warehouseQty >= 10) return false;
-      if (stockFilter === 'negative-warehouse' && p.warehouseQty >= 0) return false;
+      const alert = getWarehouseStockAlert(p.warehouseQty);
+      if (stockFilter === 'low-warehouse' && !alert.isLow) return false;
+      if (stockFilter === 'negative-warehouse' && alert.status !== 'negative') return false;
       if (stockFilter === 'in-machine' && p.machineQty <= 0) return false;
       if (stockFilter === 'locker-pool' && !p.isLockerPool) return false;
       if (q && !p.productName.toLowerCase().includes(q)) return false;
@@ -1944,7 +1954,10 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               {(
                 [
                   { id: 'all', label: '전체' },
-                  { id: 'low-warehouse', label: '창고 부족(10개 미만)' },
+                  {
+                    id: 'low-warehouse',
+                    label: `창고 부족(${LOW_WAREHOUSE_STOCK_THRESHOLD}개 미만 · ${lowWarehouseCount})`,
+                  },
                   {
                     id: 'negative-warehouse',
                     label: `마이너스 재고(${negativeWarehouseCount})`,
@@ -2029,6 +2042,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   const unitVatInc = Math.round(p.latestUnitPrice || 0);
                   const unitSupply = Math.round(unitVatInc / 1.1);
                   const unitVat = Math.max(0, unitVatInc - unitSupply);
+                  const warehouseAlert = getWarehouseStockAlert(p.warehouseQty);
                   return (
                     <tr
                       key={p.productName}
@@ -2051,9 +2065,15 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                               관물대 공용
                             </span>
                           )}
-                          {p.warehouseQty < 10 && (
-                            <span className="text-[11px] font-medium text-amber-700 whitespace-nowrap">
-                              보관 부족
+                          {warehouseAlert.label && (
+                            <span
+                              className={`text-[11px] font-medium whitespace-nowrap ${
+                                warehouseAlert.status === 'empty'
+                                  ? 'text-rose-700'
+                                  : 'text-amber-700'
+                              }`}
+                            >
+                              {warehouseAlert.label}
                             </span>
                           )}
                         </span>
