@@ -2127,6 +2127,60 @@ export default function App() {
     );
   };
 
+  const handleUpdatePurchaseDate = (purchaseId: string, rawNextDate: string) => {
+    const nextDate = rawNextDate.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) {
+      showToast('날짜는 YYYY-MM-DD 형식으로 입력해주세요.');
+      return;
+    }
+    const [y, m, d] = nextDate.split('-').map(Number);
+    const checkDate = new Date(y, m - 1, d);
+    if (
+      checkDate.getFullYear() !== y ||
+      checkDate.getMonth() !== m - 1 ||
+      checkDate.getDate() !== d
+    ) {
+      showToast('유효하지 않은 날짜입니다. 다시 확인해주세요.');
+      return;
+    }
+
+    let updatedRecord: PurchaseRecord | null = null;
+    let dateChanged = false;
+
+    updateAppState((prev) => {
+      const target = prev.purchases.find((p) => p.id === purchaseId);
+      if (!target) return prev;
+      if (target.date === nextDate) return prev;
+
+      dateChanged = true;
+      updatedRecord = { ...target, date: nextDate };
+      const nextPurchases = prev.purchases.map((p) =>
+        p.id === purchaseId ? (updatedRecord as PurchaseRecord) : p
+      );
+      const allStores = getAllStores(prev);
+      const nextStores: StoreBranch[] = allStores.map((b) => ({
+        ...b,
+        purchases: nextPurchases,
+      }));
+
+      return {
+        ...prev,
+        purchases: nextPurchases,
+        stores: nextStores,
+      };
+    });
+
+    if (!dateChanged || !updatedRecord) return;
+
+    if (user) {
+      updatePurchasesBatch(user.uid, [updatedRecord]);
+    }
+
+    showToast(
+      '날짜가 수정되었습니다. 재고·월별 집계 정합성을 위해 [로그 기준 재고 재계산]을 권장합니다.'
+    );
+  };
+
   const handleDeletePurchase = (purchaseId: string) => {
     const updatedMachinesToSync: Array<{ storeId: string; machine: MachineConfig }> = [];
 
@@ -3576,6 +3630,7 @@ export default function App() {
             onClearFocusedDate={() => setInventoryFocusedDate('')}
             onChangeFocusedDate={(d) => setInventoryFocusedDate(d)}
             onAddPurchases={handleAddPurchases}
+            onUpdatePurchaseDate={handleUpdatePurchaseDate}
             onDeletePurchase={handleDeletePurchase}
             onEditInventoryProducts={handleEditInventoryProducts}
             onDeleteInventoryProducts={handleDeleteInventoryProducts}

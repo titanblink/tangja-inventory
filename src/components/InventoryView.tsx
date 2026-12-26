@@ -13,6 +13,7 @@ import {
   ChevronDown,
   ChevronRight,
   RefreshCw,
+  Calendar,
 } from 'lucide-react';
 import type {
   AppState,
@@ -42,6 +43,7 @@ interface InventoryViewProps {
   onClearFocusedDate: () => void;
   onChangeFocusedDate: (dateStr: string) => void;
   onAddPurchases: (items: Omit<PurchaseRecord, 'id' | 'createdAt'>[]) => void;
+  onUpdatePurchaseDate: (purchaseId: string, nextDate: string) => void;
   onDeletePurchase: (purchaseId: string) => void;
   onEditInventoryProducts: (edits: InventoryProductEdit[]) => void;
   onDeleteInventoryProducts: (productNames: string[]) => void;
@@ -65,6 +67,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   onClearFocusedDate,
   onChangeFocusedDate,
   onAddPurchases,
+  onUpdatePurchaseDate,
   onDeletePurchase,
   onEditInventoryProducts,
   onDeleteInventoryProducts,
@@ -125,6 +128,44 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [stockFilter, setStockFilter] = useState<
     'all' | 'low-warehouse' | 'negative-warehouse' | 'in-machine' | 'locker-pool'
   >('all');
+  const [editingDatePurchase, setEditingDatePurchase] = useState<PurchaseRecord | null>(null);
+  const [editDateValue, setEditDateValue] = useState<string>('');
+  const [editDateError, setEditDateError] = useState<string>('');
+
+  const openEditPurchaseDateModal = (purchase: PurchaseRecord) => {
+    setEditingDatePurchase(purchase);
+    setEditDateValue(purchase.date);
+    setEditDateError('');
+  };
+
+  const handleSubmitEditPurchaseDate = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingDatePurchase) return;
+    const trimmed = editDateValue.trim();
+    if (!trimmed) {
+      setEditDateError('입고 날짜를 선택해주세요.');
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      setEditDateError('YYYY-MM-DD 형식으로 입력해주세요.');
+      return;
+    }
+    const [y, m, d] = trimmed.split('-').map(Number);
+    const checkDate = new Date(y, m - 1, d);
+    if (
+      checkDate.getFullYear() !== y ||
+      checkDate.getMonth() !== m - 1 ||
+      checkDate.getDate() !== d
+    ) {
+      setEditDateError('존재하지 않는 날짜입니다. 다시 확인해주세요.');
+      return;
+    }
+    if (trimmed !== editingDatePurchase.date) {
+      onUpdatePurchaseDate(editingDatePurchase.id, trimmed);
+    }
+    setEditingDatePurchase(null);
+    setEditDateError('');
+  };
   const [selectedProducts, setSelectedProducts] = useState<Set<string>>(() => new Set());
   const [confirmDeleteSelected, setConfirmDeleteSelected] = useState<boolean>(false);
   const [editModalOpen, setEditModalOpen] = useState<boolean>(false);
@@ -2295,7 +2336,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 <th className="py-2.5 px-3 text-right font-medium">공급가액</th>
                 <th className="py-2.5 px-3 text-right font-medium">부가세 (VAT)</th>
                 <th className="py-2.5 px-4 text-right font-medium">총금액 (실지출)</th>
-                <th className="py-2.5 px-3 text-right font-medium">삭제</th>
+                <th className="py-2.5 px-3 text-right font-medium whitespace-nowrap">관리</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -2310,7 +2351,17 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   const resolved = resolvePurchaseAmounts(p);
                   return (
                     <tr key={p.id} className="hover:bg-slate-50/70">
-                      <td className="py-2.5 px-4 font-mono-num text-slate-600">{p.date}</td>
+                      <td className="py-2.5 px-4 font-mono-num text-slate-600">
+                        <button
+                          type="button"
+                          onClick={() => openEditPurchaseDateModal(p)}
+                          title="클릭하여 입고 날짜 수정"
+                          className="inline-flex items-center gap-1 hover:text-blue-700 hover:underline underline-offset-2 cursor-pointer whitespace-nowrap"
+                        >
+                          <span>{p.date}</span>
+                          <Calendar className="w-3 h-3 text-slate-400" />
+                        </button>
+                      </td>
                       <td className="py-2.5 px-3 text-slate-600">{p.supplier || '-'}</td>
                       <td className="py-2.5 px-3 font-medium text-slate-900">
                         <span className="inline-flex flex-wrap items-center gap-1.5">
@@ -2351,15 +2402,27 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       <td className="py-2.5 px-4 text-right font-mono-num font-semibold text-rose-700">
                         {formatKRW(resolved.totalAmount)}
                       </td>
-                      <td className="py-2.5 px-3 text-right">
-                        <button
-                          type="button"
-                          onClick={() => onDeletePurchase(p.id)}
-                          aria-label="사입 내역 삭제"
-                          className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => openEditPurchaseDateModal(p)}
+                            aria-label="사입 날짜 수정"
+                            title="입고 날짜 수정"
+                            className="p-1 text-slate-400 hover:text-blue-600 rounded cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeletePurchase(p.id)}
+                            aria-label="사입 내역 삭제"
+                            title="사입 내역 삭제"
+                            className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -2928,6 +2991,158 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           </form>
         </div>
       )}
+
+      {/* Purchase Date Edit Modal */}
+      {editingDatePurchase && (() => {
+        const resolved = resolvePurchaseAmounts(editingDatePurchase);
+        const isOpening = editingDatePurchase.isOpeningStock === true;
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="edit-purchase-date-title"
+          >
+            <form
+              onSubmit={handleSubmitEditPurchaseDate}
+              className="bg-white border border-slate-200 rounded-xl shadow-xl w-full max-w-md overflow-hidden"
+            >
+              <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3">
+                <div>
+                  <h3
+                    id="edit-purchase-date-title"
+                    className="text-sm font-bold text-slate-900"
+                  >
+                    사입 내역 입고 날짜 수정
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    날짜를 변경하면 일별·월별 사입 집계와 정렬 순서가 함께 갱신됩니다.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingDatePurchase(null);
+                    setEditDateError('');
+                  }}
+                  aria-label="닫기"
+                  className="p-1 text-slate-400 hover:text-slate-700 rounded-md cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4">
+                {/* Read-only context summary to avoid confusion */}
+                <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-900 inline-flex flex-wrap items-center gap-1.5">
+                      <span>{editingDatePurchase.productName}</span>
+                      {isOpening && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-200 text-slate-700 whitespace-nowrap">
+                          기초 재고
+                        </span>
+                      )}
+                      {editingDatePurchase.isLockerPool && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-pink-50 text-pink-700 border border-pink-200 whitespace-nowrap">
+                          공용
+                        </span>
+                      )}
+                    </span>
+                    <span className="text-[11px] text-slate-500 whitespace-nowrap">
+                      {editingDatePurchase.source === 'invoice-scan' ? '명세서 스캔' : '직접 입력'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-y-1.5 gap-x-3 text-[11px] text-slate-600 pt-1 border-t border-slate-200">
+                    <div>
+                      거래처:{' '}
+                      <strong className="text-slate-800">
+                        {editingDatePurchase.supplier || '-'}
+                      </strong>
+                    </div>
+                    <div className="text-right font-mono-num">
+                      수량:{' '}
+                      <strong className="text-slate-800">
+                        {formatNumber(resolved.quantity)}개
+                      </strong>
+                    </div>
+                    <div className="font-mono-num">
+                      단가:{' '}
+                      <strong className="text-slate-800">
+                        {formatKRW(resolved.unitPrice)}
+                      </strong>
+                    </div>
+                    <div className="text-right font-mono-num">
+                      합계:{' '}
+                      <strong className={isOpening ? 'text-slate-600' : 'text-rose-700'}>
+                        {formatKRW(resolved.totalAmount)}
+                      </strong>
+                    </div>
+                  </div>
+                  {isOpening && (
+                    <p className="text-[11px] text-slate-500 pt-1 border-t border-slate-200">
+                      기초 재고 항목입니다. 날짜를 변경해도 당일/월별 사입 지출액 집계에서는 계속 제외됩니다.
+                    </p>
+                  )}
+                </div>
+
+                {/* Date input */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <label
+                      htmlFor="edit-purchase-date-input"
+                      className="font-semibold text-slate-700"
+                    >
+                      변경할 입고 날짜 (YYYY-MM-DD)
+                    </label>
+                    <span className="text-[11px] text-slate-500 font-mono-num">
+                      기존: {editingDatePurchase.date}
+                    </span>
+                  </div>
+                  <input
+                    id="edit-purchase-date-input"
+                    type="date"
+                    value={editDateValue}
+                    onChange={(e) => {
+                      setEditDateValue(e.target.value);
+                      if (editDateError) setEditDateError('');
+                    }}
+                    className="w-full px-3 py-2 text-sm font-mono-num text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    required
+                  />
+                  {editDateError && (
+                    <p className="text-[11px] font-medium text-rose-600">{editDateError}</p>
+                  )}
+                  {focusedDate && editDateValue && editDateValue !== focusedDate && (
+                    <p className="text-[11px] text-amber-700">
+                      현재 날짜 필터({focusedDate})가 적용되어 있어 저장 후 변경된 날짜에서 확인할 수 있습니다.
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingDatePurchase(null);
+                    setEditDateError('');
+                  }}
+                  className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer"
+                >
+                  취소
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
+                >
+                  날짜 저장
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
     </div>
   );
 };
