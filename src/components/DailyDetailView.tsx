@@ -109,6 +109,16 @@ interface DailyDetailViewProps {
     slotIndex: number,
     recallQty: number
   ) => void;
+  onClearSlotProductName: (
+    dateStr: string,
+    machineId: number,
+    slotIndex: number,
+    options: {
+      mode: 'name-only' | 'reset-with-recall';
+      clearAlias: boolean;
+      recallQty?: number;
+    }
+  ) => void;
   onDeleteSupplyLog: (dateStr: string, logId: string) => void;
   onResetDayAmounts: (dateStr: string) => void;
   onUpdateDailyNote: (dateStr: string, note: string) => void;
@@ -126,6 +136,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
   onUpdateSlotParLevel,
   onSyncSlotDailyEntry,
   onRecallSlotToWarehouse,
+  onClearSlotProductName,
   onDeleteSupplyLog,
   onResetDayAmounts,
   onUpdateDailyNote,
@@ -169,6 +180,25 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     currentWarehouseQty: number;
   } | null>(null);
   const [recallQtyInput, setRecallQtyInput] = useState<string>('0');
+  const [clearProductModal, setClearProductModal] = useState<{
+    machineId: number;
+    machineLabel: string;
+    slotIndex: number;
+    productName: string;
+    slotAlias: string;
+    currentSlotQty: number;
+    dayLogsCount: number;
+    hasEarlierCarryover: boolean;
+  } | null>(null);
+  const [clearAliasChecked, setClearAliasChecked] = useState<boolean>(true);
+  const [clearRecallQtyInput, setClearRecallQtyInput] = useState<string>('0');
+  const [undoClearToast, setUndoClearToast] = useState<{
+    machineId: number;
+    slotIndex: number;
+    previousProductName: string;
+    previousSlotAlias: string;
+  } | null>(null);
+  const undoClearTimerRef = useRef<number | null>(null);
   const [parDrafts, setParDrafts] = useState<Record<string, string>>({});
   const [slotDrafts, setSlotDrafts] = useState<Record<string, SlotDraft>>({});
   const [slotErrors, setSlotErrors] = useState<Record<string, string>>({});
@@ -607,6 +637,19 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       return;
     }
 
+    // Protect manual backspace to "" on a slot that still has a saved productName
+    // so blur/auto-save never snaps it back to the old typo (e.g. "키").
+    if (
+      currentDraft.productName !== undefined &&
+      !cleanName &&
+      dateHistory.productName.trim() !== '' &&
+      !hasPositiveQtyInput
+    ) {
+      slotDraftsRef.current[key] = currentDraft;
+      setSlotDrafts((prev) => ({ ...prev, [key]: currentDraft }));
+      return;
+    }
+
     const autoPrice = cleanName ? lookupProductUnitPrice(cleanName, ctx.state) : null;
     const unitPrice =
       currentDraft.unitPrice !== undefined && currentDraft.unitPrice !== ''
@@ -980,8 +1023,11 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
           .productName
       : '';
     const savedInit = getSlotDayLogs(machineId, slotIndex, val || currentDateProd).initialQty;
+    const isClearingExistingName =
+      val.trim() === '' && currentDateProd.trim() !== '';
     const shouldDeferSync =
-      panelTab === 'initial' && savedInit === 0 && draftInitNum === 0;
+      isClearingExistingName ||
+      (panelTab === 'initial' && savedInit === 0 && draftInitNum === 0);
 
     scheduleSlotSync(
       machineId,
@@ -992,6 +1038,84 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       },
       { skipDebounce: shouldDeferSync }
     );
+  };
+
+  const triggerUndoClearToast = (
+    machineId: number,
+    slotIndex: number,
+    previousProductName: string,
+    previousSlotAlias: string
+  ) => {
+    if (undoClearTimerRef.current !== null) {
+      window.clearTimeout(undoClearTimerRef.current);
+    }
+    setUndoClearToast({
+      machineId,
+      slotIndex,
+      previousProductName,
+      previousSlotAlias,
+    });
+    undoClearTimerRef.current = window.setTimeout(() => {
+      setUndoClearToast(null);
+      undoClearTimerRef.current = null;
+    }, 6000);
+  };
+
+  const handleRequestClearProductName = (
+    machineId: number,
+    machineLabel: string,
+    slot: MachineSlot
+  ) => {
+    const scopeKey = getSlotScopeKey(machineId, slot.slotIndex);
+    const draft = slotDraftsRef.current[scopeKey] ?? slotDrafts[scopeKey] ?? {};
+    const dateHistory = resolveSlotHistoryForDate(
+      slot,
+      machineId,
+      activeBranch.dailyRecords,
+      dateStr
+    );
+    const savedName = dateHistory.productName.trim();
+    const displayName = (
+      draft.productName !== undefined ? draft.productName : dateHistory.productName
+    ).trim();
+    const displayAlias = (
+      draft.slotAlias !== undefined ? draft.slotAlias : dateHistory.slotAlias || ''
+    ).trim();
+    const slotStock = savedName ? getSlotUnifiedStock(machineId, slot, savedName) : 0;
+    const dayLogs = (activeBranch.dailyRecords[dateStr]?.supplyLogs ?? []).filter(
+      (l) =>
+        l.machineId === machineId &&
+        l.slotIndex === slot.slotIndex &&
+        l.type !== 'recall' &&
+        l.type !== 'return'
+    );
+    const dayLogsCount = dayLogs.length;
+
+    // Pure unsaved draft (no saved product, no stock, no logs): clear instantly + undo bar
+    if (!savedName && slotStock <= 0 && dayLogsCount === 0) {
+      if (!displayName && !displayAlias) return;
+      clearSlotTimersAndDraft(machineId, slot.slotIndex);
+      triggerUndoClearToast(machineId, slot.slotIndex, displayName, displayAlias);
+      return;
+    }
+
+    const hasEarlierCarryover =
+      Boolean(dateHistory.startDate) &&
+      dateHistory.startDate < dateStr &&
+      slotStock > 0;
+
+    setClearAliasChecked(true);
+    setClearRecallQtyInput(String(Math.max(0, slotStock)));
+    setClearProductModal({
+      machineId,
+      machineLabel,
+      slotIndex: slot.slotIndex,
+      productName: savedName || displayName,
+      slotAlias: displayAlias,
+      currentSlotQty: Math.max(0, slotStock),
+      dayLogsCount,
+      hasEarlierCarryover,
+    });
   };
 
   const isQuadMachine = selectedMachine?.type === 'quad';
@@ -2784,31 +2908,50 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
 
                           {/* 1행: [제품명] | ([수량 정산]에서만 [세팅갯수: N개]) */}
                           <div className="flex items-center gap-1.5">
-                            <div className="flex-1 min-w-0">
-                              <ImeTextInput
-                                value={productNameVal}
-                                onChangeValue={(val) =>
-                                  handleSlotProductNameChange(
-                                    selectedMachine.id,
-                                    slot.slotIndex,
-                                    val
-                                  )
-                                }
-                                onSelectSuggestion={(item) =>
-                                  handleSlotProductNameChange(
-                                    selectedMachine.id,
-                                    slot.slotIndex,
-                                    item
-                                  )
-                                }
-                                onBlurCommit={() =>
-                                  flushSlotSync(selectedMachine.id, slot.slotIndex)
-                                }
-                                suggestions={knownProducts}
-                                placeholder="제품명 입력"
-                                ariaLabel={`${slot.slotIndex}번 칸 제품명`}
-                                className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
-                              />
+                            <div className="flex-1 min-w-0 flex items-center gap-1">
+                              <div className="flex-1 min-w-0">
+                                <ImeTextInput
+                                  value={productNameVal}
+                                  onChangeValue={(val) =>
+                                    handleSlotProductNameChange(
+                                      selectedMachine.id,
+                                      slot.slotIndex,
+                                      val
+                                    )
+                                  }
+                                  onSelectSuggestion={(item) =>
+                                    handleSlotProductNameChange(
+                                      selectedMachine.id,
+                                      slot.slotIndex,
+                                      item
+                                    )
+                                  }
+                                  onBlurCommit={() =>
+                                    flushSlotSync(selectedMachine.id, slot.slotIndex)
+                                  }
+                                  suggestions={knownProducts}
+                                  placeholder="제품명 입력"
+                                  ariaLabel={`${slot.slotIndex}번 칸 제품명`}
+                                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                />
+                              </div>
+                              {(productNameVal.trim() !== '' || dateProductName.trim() !== '') && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleRequestClearProductName(
+                                      selectedMachine.id,
+                                      formatMachineLabel(selectedMachine),
+                                      slot
+                                    )
+                                  }
+                                  title="제품명 비우기"
+                                  aria-label={`${slot.slotIndex}번 칸 제품명 비우기`}
+                                  className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 border border-slate-200 rounded-lg shrink-0 transition-colors cursor-pointer"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                             </div>
                             {isSettlementTab && (
                               <label className="inline-flex items-center gap-1 px-1.5 py-1 rounded-lg bg-white border border-slate-200 text-[11px] font-mono-num cursor-pointer shrink-0">
@@ -3339,6 +3482,15 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
 
                   const handleLockerProductNameInput = (val: string) => {
                     const matchedPrice = lookupProductUnitPrice(val, state);
+                    if (val.trim() === '' && dateProductName.trim() !== '') {
+                      scheduleSlotSync(
+                        selectedMachine.id,
+                        selectedSlot.slotIndex,
+                        { productName: '' },
+                        { skipDebounce: true }
+                      );
+                      return;
+                    }
                     if (
                       !isSettlementTab &&
                       saved.initialQty === 0 &&
@@ -3409,18 +3561,18 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                             <span className="text-sm font-bold text-slate-900 whitespace-nowrap">
                               {selectedSlot.slotIndex}번 칸
                             </span>
-                            <span className="text-slate-300" aria-hidden="true">
-                              ·
-                            </span>
-                            <span
-                              className={`text-xs font-medium truncate ${
-                                cleanAlias || cleanName ? 'text-slate-700' : 'text-slate-400'
-                              }`}
-                            >
-                              {cleanAlias
-                                ? `${cleanAlias}${cleanName ? ` (${cleanName})` : ''}`
-                                : cleanName || '비어 있음'}
-                            </span>
+                            {(cleanAlias || cleanName) && (
+                              <>
+                                <span className="text-slate-300" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span className="text-xs font-medium truncate text-slate-700">
+                                  {cleanAlias
+                                    ? `${cleanAlias}${cleanName ? ` (${cleanName})` : ''}`
+                                    : cleanName}
+                                </span>
+                              </>
+                            )}
                           </div>
 
                           <div
@@ -3476,19 +3628,39 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                 </span>
                               )}
                             </div>
-                            <ImeTextInput
-                              value={productNameVal}
-                              onChangeValue={handleLockerProductNameInput}
-                              onSelectSuggestion={handleLockerProductNameInput}
-                              onBlurCommit={() =>
-                                flushSlotSync(selectedMachine.id, selectedSlot.slotIndex)
-                              }
-                              suggestions={knownProducts}
-                              placeholder="제품명 입력 (예: 산리오 피규어)"
-                              required
-                              ariaLabel={`${selectedSlot.slotIndex}번 칸 제품명`}
-                              className="w-full px-3 py-1.5 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
-                            />
+                            <div className="flex items-center gap-1.5">
+                              <div className="flex-1 min-w-0">
+                                <ImeTextInput
+                                  value={productNameVal}
+                                  onChangeValue={handleLockerProductNameInput}
+                                  onSelectSuggestion={handleLockerProductNameInput}
+                                  onBlurCommit={() =>
+                                    flushSlotSync(selectedMachine.id, selectedSlot.slotIndex)
+                                  }
+                                  suggestions={knownProducts}
+                                  placeholder="제품명 입력 (예: 산리오 피규어)"
+                                  ariaLabel={`${selectedSlot.slotIndex}번 칸 제품명`}
+                                  className="w-full px-3 py-1.5 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                />
+                              </div>
+                              {(productNameVal.trim() !== '' || dateProductName.trim() !== '') && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleRequestClearProductName(
+                                      selectedMachine.id,
+                                      formatMachineLabel(selectedMachine),
+                                      selectedSlot
+                                    )
+                                  }
+                                  aria-label={`${selectedSlot.slotIndex}번 칸 제품명 비우기`}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-rose-700 bg-white hover:bg-rose-50 border border-slate-200 hover:border-rose-200 rounded-lg shrink-0 transition-colors cursor-pointer whitespace-nowrap"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                  <span>비우기</span>
+                                </button>
+                              )}
+                            </div>
                           </div>
 
                           {/* Optional Slot Display Alias Input */}
@@ -4219,32 +4391,50 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                           </div>
                         )}
                         <div className="flex items-center gap-2">
-                          <div className="flex-1 min-w-0">
-                            <ImeTextInput
-                              value={productNameVal}
-                              onChangeValue={(val) =>
-                                handleSlotProductNameChange(
-                                  selectedMachine.id,
-                                  selectedSlot.slotIndex,
-                                  val
-                                )
-                              }
-                              onSelectSuggestion={(item) =>
-                                handleSlotProductNameChange(
-                                  selectedMachine.id,
-                                  selectedSlot.slotIndex,
-                                  item
-                                )
-                              }
-                              onBlurCommit={() =>
-                                flushSlotSync(selectedMachine.id, selectedSlot.slotIndex)
-                              }
-                              suggestions={knownProducts}
-                              placeholder="제품명 입력 (예: 산리오 시나모롤 키링)"
-                              required
-                              ariaLabel="제품명"
-                              className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
-                            />
+                          <div className="flex-1 min-w-0 flex items-center gap-1.5">
+                            <div className="flex-1 min-w-0">
+                              <ImeTextInput
+                                value={productNameVal}
+                                onChangeValue={(val) =>
+                                  handleSlotProductNameChange(
+                                    selectedMachine.id,
+                                    selectedSlot.slotIndex,
+                                    val
+                                  )
+                                }
+                                onSelectSuggestion={(item) =>
+                                  handleSlotProductNameChange(
+                                    selectedMachine.id,
+                                    selectedSlot.slotIndex,
+                                    item
+                                  )
+                                }
+                                onBlurCommit={() =>
+                                  flushSlotSync(selectedMachine.id, selectedSlot.slotIndex)
+                                }
+                                suggestions={knownProducts}
+                                placeholder="제품명 입력 (예: 산리오 시나모롤 키링)"
+                                ariaLabel="제품명"
+                                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                              />
+                            </div>
+                            {(productNameVal.trim() !== '' || dateProductName.trim() !== '') && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleRequestClearProductName(
+                                    selectedMachine.id,
+                                    formatMachineLabel(selectedMachine),
+                                    selectedSlot
+                                  )
+                                }
+                                aria-label="제품명 비우기"
+                                className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium text-slate-600 hover:text-rose-700 bg-white hover:bg-rose-50 border border-slate-200 hover:border-rose-200 rounded-lg shrink-0 transition-colors cursor-pointer whitespace-nowrap"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                                <span>비우기</span>
+                              </button>
+                            )}
                           </div>
                           {isSettlementTab && isBaselineMachine && (
                             <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-xs font-mono-num cursor-pointer shrink-0">
@@ -5051,6 +5241,173 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
           </div>
         );
       })()}
+
+      {/* Clear Product Name / Slot Reset Confirmation Modal */}
+      {clearProductModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="clear-product-modal-title"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl shadow-xl max-w-md w-full p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-lg bg-amber-50 border border-amber-200 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-4 h-4 text-amber-600" />
+              </div>
+              <div className="space-y-1 min-w-0">
+                <h3 id="clear-product-modal-title" className="text-sm font-bold text-slate-900">
+                  제품명 삭제 · 칸 비우기 확인
+                </h3>
+                <p className="text-xs text-slate-700 leading-relaxed">
+                  <strong>{clearProductModal.slotIndex}번 칸</strong>의{' '}
+                  <strong>&apos;{clearProductModal.productName}&apos;</strong> 제품명을 삭제하시겠습니까?
+                  {(clearProductModal.currentSlotQty > 0 || clearProductModal.dayLogsCount > 0) && (
+                    <span className="text-slate-600">
+                      {' '}
+                      (현재 수량 {formatNumber(clearProductModal.currentSlotQty)}개 · 당일 로그{' '}
+                      {clearProductModal.dayLogsCount}건이 남아있어 재고/이월 계산에 영향을 줄 수 있습니다.)
+                    </span>
+                  )}
+                </p>
+              </div>
+            </div>
+
+            {clearProductModal.hasEarlierCarryover && (
+              <div className="px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900 leading-relaxed">
+                전일부터 이월된 재고가 남아 있는 칸입니다. 이력을 안전하게 마감하려면{' '}
+                <strong>[칸 초기화(회수 처리 후 비움)]</strong>을 선택하는 것을 권장합니다.
+              </div>
+            )}
+
+            <div className="space-y-2.5 bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-600">회수 처리 시 창고 복귀 수량</span>
+                <div className="flex items-center gap-1">
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={0}
+                    value={clearRecallQtyInput}
+                    onFocus={(e) => e.currentTarget.select()}
+                    onChange={(e) => setClearRecallQtyInput(e.target.value)}
+                    aria-label="회수 수량"
+                    className="w-16 px-2 py-1 text-right text-xs font-bold font-mono-num text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-600"
+                  />
+                  <span className="text-slate-600">개</span>
+                </div>
+              </div>
+
+              {clearProductModal.slotAlias && (
+                <label className="flex items-center gap-2 pt-2 border-t border-slate-200 text-[11px] text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={clearAliasChecked}
+                    onChange={(e) => setClearAliasChecked(e.target.checked)}
+                    className="rounded border-slate-300 text-blue-600 cursor-pointer"
+                  />
+                  <span>
+                    칸 표시용 별칭(<strong>{clearProductModal.slotAlias}</strong>)도 함께 초기화
+                  </span>
+                </label>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setClearProductModal(null)}
+                className="px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  clearSlotTimersAndDraft(
+                    clearProductModal.machineId,
+                    clearProductModal.slotIndex
+                  );
+                  onClearSlotProductName(
+                    dateStr,
+                    clearProductModal.machineId,
+                    clearProductModal.slotIndex,
+                    {
+                      mode: 'name-only',
+                      clearAlias: clearAliasChecked,
+                    }
+                  );
+                  setClearProductModal(null);
+                }}
+                className="px-3 py-2 text-xs font-semibold text-slate-800 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-lg cursor-pointer whitespace-nowrap"
+              >
+                제품명만 비우기
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const qty = Math.max(0, Math.round(Number(clearRecallQtyInput) || 0));
+                  clearSlotTimersAndDraft(
+                    clearProductModal.machineId,
+                    clearProductModal.slotIndex
+                  );
+                  onClearSlotProductName(
+                    dateStr,
+                    clearProductModal.machineId,
+                    clearProductModal.slotIndex,
+                    {
+                      mode: 'reset-with-recall',
+                      clearAlias: clearAliasChecked,
+                      recallQty: qty,
+                    }
+                  );
+                  setClearProductModal(null);
+                }}
+                className="px-3 py-2 text-xs font-semibold text-white bg-teal-600 hover:bg-teal-700 rounded-lg cursor-pointer whitespace-nowrap"
+              >
+                칸 초기화(회수 처리 후 비움)
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Undo Toast for instant draft-only clears */}
+      {undoClearToast && (
+        <div
+          role="status"
+          className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 flex items-center gap-3 px-4 py-2.5 bg-slate-900 text-white text-xs rounded-xl shadow-lg"
+        >
+          <span>
+            {undoClearToast.slotIndex}번 칸의 &apos;{undoClearToast.previousProductName}&apos;
+            제품명을 비웠습니다.
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              if (undoClearTimerRef.current !== null) {
+                window.clearTimeout(undoClearTimerRef.current);
+                undoClearTimerRef.current = null;
+              }
+              scheduleSlotSync(
+                undoClearToast.machineId,
+                undoClearToast.slotIndex,
+                {
+                  productName: undoClearToast.previousProductName,
+                  ...(undoClearToast.previousSlotAlias
+                    ? { slotAlias: undoClearToast.previousSlotAlias }
+                    : {}),
+                },
+                { skipDebounce: true }
+              );
+              setUndoClearToast(null);
+            }}
+            className="px-2 py-1 text-[11px] font-semibold text-amber-300 hover:text-amber-200 underline underline-offset-2 cursor-pointer whitespace-nowrap"
+          >
+            되돌리기
+          </button>
+        </div>
+      )}
 
       {/* Terminal Revenue Excel Import Preview & Verification Modal */}
       {revenueImportPreview && (

@@ -1977,6 +1977,294 @@ export default function App() {
     }
   };
 
+  const handleClearSlotProductName = (
+    dateStr: string,
+    machineId: number,
+    slotIndex: number,
+    options: {
+      mode: 'name-only' | 'reset-with-recall';
+      clearAlias: boolean;
+      recallQty?: number;
+    }
+  ) => {
+    if (options.mode === 'reset-with-recall') {
+      const storeId = activeStoreIdRef.current;
+      const cleanRecallQty = Math.max(0, Math.round(Number(options.recallQty) || 0));
+      let updatedMachine: MachineConfig | null = null;
+      let updatedRecord: DailyRecord | null = null;
+      let toastText = '';
+
+      updateAppState((prev) =>
+        mutateActiveBranch(prev, (branch) => {
+          const machine = branch.machines.find((m) => m.id === machineId);
+          const slot = machine?.slots.find((s) => s.slotIndex === slotIndex);
+          if (!machine || !slot) return branch;
+
+          const baseHistory = getSlotHistoryEntries(slot, machineId, branch.dailyRecords);
+          const dateHistory = resolveSlotHistoryForDate(
+            slot,
+            machineId,
+            branch.dailyRecords,
+            dateStr
+          );
+          const oldName = normalizeProductName(dateHistory.productName || slot.productName);
+          const oldUnitPrice = Math.max(
+            0,
+            Math.round(
+              Number(dateHistory.unitPrice) ||
+                Number(slot.unitPrice) ||
+                (oldName ? lookupProductUnitPrice(oldName, prev) || 0 : 0)
+            )
+          );
+          const logProductName = oldName || `${machineId}번(${slotIndex}칸) 기존 제품`;
+
+          let nextHistory: SlotProductHistoryEntry[] = baseHistory;
+          if (dateHistory.entry) {
+            nextHistory = baseHistory.map((h) =>
+              h.id === dateHistory.entry!.id ? { ...h, endDate: dateStr } : h
+            );
+          } else if (oldName) {
+            nextHistory = [
+              ...baseHistory,
+              {
+                id: `hist-${dateStr}-${Date.now()}`,
+                startDate: dateStr,
+                endDate: dateStr,
+                productName: oldName,
+                unitPrice: oldUnitPrice,
+                parLevel: slot.parLevel,
+              },
+            ].sort((a, b) => a.startDate.localeCompare(b.startDate));
+          }
+
+          let nextDailyRecords = branch.dailyRecords;
+          if (cleanRecallQty > 0) {
+            const existingRecord = branch.dailyRecords[dateStr] ?? {
+              date: dateStr,
+              machineRevenues: {},
+              supplyLogs: [],
+            };
+            const recallLog: SupplyLogItem = {
+              id: `rec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              machineId,
+              slotIndex,
+              productName: logProductName,
+              quantity: cleanRecallQty,
+              unitPrice: oldUnitPrice,
+              totalAmount: cleanRecallQty * oldUnitPrice,
+              type: 'recall',
+              memo: '칸 초기화 창고 회수',
+              createdAt: Date.now(),
+            };
+            updatedRecord = {
+              ...existingRecord,
+              supplyLogs: [...existingRecord.supplyLogs, recallLog],
+            };
+            nextDailyRecords = {
+              ...branch.dailyRecords,
+              [dateStr]: updatedRecord,
+            };
+            toastText = `${slotIndex}번 칸 ${logProductName} ${cleanRecallQty}개를 회수 처리하고 칸을 비웠습니다.`;
+          } else {
+            toastText = `${slotIndex}번 칸을 초기화하여 비웠습니다.`;
+          }
+
+          const latestOpen = getLatestOpenHistoryEntry(nextHistory);
+          const fullLogMap = computeBranchSlotStockMap({
+            ...branch,
+            dailyRecords: nextDailyRecords,
+          });
+          const nextTopProductName = latestOpen ? latestOpen.productName : '';
+          const nextTopQty = nextTopProductName
+            ? getSlotStockFromLogs(fullLogMap, machineId, slotIndex, nextTopProductName)
+            : 0;
+          const preservedAlias = options.clearAlias
+            ? undefined
+            : (dateHistory.slotAlias || slot.slotAlias || '').trim() || undefined;
+
+          const nextMachines = branch.machines.map((m) => {
+            if (m.id !== machineId) return m;
+            updatedMachine = {
+              ...m,
+              slots: m.slots.map((s) =>
+                s.slotIndex === slotIndex
+                  ? {
+                      ...s,
+                      productName: nextTopProductName,
+                      slotAlias: latestOpen
+                        ? latestOpen.slotAlias || preservedAlias
+                        : preservedAlias,
+                      quantity: nextTopQty,
+                      unitPrice: latestOpen ? latestOpen.unitPrice : 0,
+                      salePrice: latestOpen ? s.salePrice : 0,
+                      productHistory: nextHistory,
+                    }
+                  : s
+              ),
+            };
+            return updatedMachine;
+          });
+
+          return {
+            ...branch,
+            machines: nextMachines,
+            dailyRecords: nextDailyRecords,
+          };
+        })
+      );
+
+      if (user) {
+        if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+        if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
+      }
+      showToast(toastText || `${slotIndex}번 칸을 비웠습니다.`);
+      return;
+    }
+
+    // Mode: 'name-only' — removes typo productName and same-day active-cycle typo logs so it won't resurrect
+    const storeId = activeStoreIdRef.current;
+    let updatedMachine: MachineConfig | null = null;
+    let updatedRecord: DailyRecord | null = null;
+    let removedTypoLogsCount = 0;
+    let clearedName = '';
+    let hasEarlierCarryoverRemaining = false;
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        const machine = branch.machines.find((m) => m.id === machineId);
+        const slot = machine?.slots.find((s) => s.slotIndex === slotIndex);
+        if (!machine || !slot) return branch;
+
+        const baseHistory = getSlotHistoryEntries(slot, machineId, branch.dailyRecords);
+        const dateHistory = resolveSlotHistoryForDate(
+          slot,
+          machineId,
+          branch.dailyRecords,
+          dateStr
+        );
+        clearedName = normalizeProductName(dateHistory.productName || slot.productName);
+        const clearedKey = clearedName.toLowerCase();
+
+        const existingRecord = branch.dailyRecords[dateStr];
+        let nextDailyRecords = branch.dailyRecords;
+        if (existingRecord && Array.isArray(existingRecord.supplyLogs)) {
+          const logs = existingRecord.supplyLogs;
+          let lastCycleResetIdx = -1;
+          for (let i = logs.length - 1; i >= 0; i--) {
+            const l = logs[i];
+            if (
+              l.machineId === machineId &&
+              l.slotIndex === slotIndex &&
+              (l.type === 'recall' || l.type === 'return')
+            ) {
+              lastCycleResetIdx = i;
+              break;
+            }
+          }
+          const placeholderKey = `${machineId}번(${slotIndex}칸) 제품`.toLowerCase();
+          const remainingLogs = logs.filter((l, idx) => {
+            if (idx <= lastCycleResetIdx) return true;
+            if (l.machineId !== machineId || l.slotIndex !== slotIndex) return true;
+            if (l.type === 'recall' || l.type === 'return') return true;
+            const lk = normalizeProductName(l.productName).toLowerCase();
+            if (!clearedKey || lk === clearedKey || lk === placeholderKey) {
+              removedTypoLogsCount += 1;
+              return false;
+            }
+            return true;
+          });
+          if (remainingLogs.length !== logs.length) {
+            updatedRecord = {
+              ...existingRecord,
+              supplyLogs: remainingLogs,
+            };
+            nextDailyRecords = {
+              ...branch.dailyRecords,
+              [dateStr]: updatedRecord,
+            };
+          }
+        }
+
+        const nextHistory = baseHistory
+          .filter(
+            (h) =>
+              !(
+                h.startDate === dateStr &&
+                (!clearedKey ||
+                  normalizeProductName(h.productName).toLowerCase() === clearedKey)
+              )
+          )
+          .map((h) =>
+            h.startDate < dateStr &&
+            (!h.endDate || h.endDate > dateStr) &&
+            (!clearedKey ||
+              normalizeProductName(h.productName).toLowerCase() === clearedKey)
+              ? { ...h, endDate: dateStr }
+              : h
+          );
+
+        const nextLogMap = computeBranchSlotStockMap({
+          ...branch,
+          dailyRecords: nextDailyRecords,
+        });
+        const remainingCarryoverQty = clearedName
+          ? getSlotStockFromLogs(nextLogMap, machineId, slotIndex, clearedName)
+          : 0;
+        hasEarlierCarryoverRemaining =
+          Boolean(dateHistory.startDate) &&
+          dateHistory.startDate < dateStr &&
+          remainingCarryoverQty > 0;
+
+        const preservedAlias = options.clearAlias
+          ? undefined
+          : (dateHistory.slotAlias || slot.slotAlias || '').trim() || undefined;
+
+        const nextMachines = branch.machines.map((m) => {
+          if (m.id !== machineId) return m;
+          updatedMachine = {
+            ...m,
+            slots: m.slots.map((s) =>
+              s.slotIndex === slotIndex
+                ? {
+                    ...s,
+                    productName: '',
+                    slotAlias: preservedAlias,
+                    quantity: hasEarlierCarryoverRemaining ? remainingCarryoverQty : 0,
+                    unitPrice: 0,
+                    productHistory: nextHistory,
+                  }
+                : s
+            ),
+          };
+          return updatedMachine;
+        });
+
+        return {
+          ...branch,
+          machines: nextMachines,
+          dailyRecords: nextDailyRecords,
+        };
+      })
+    );
+
+    if (user) {
+      if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+      if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
+    }
+
+    if (hasEarlierCarryoverRemaining) {
+      showToast(
+        `${slotIndex}번 칸은 전일 이월 재고가 남아 있어 [칸 초기화(회수 처리 후 비움)]을 권장합니다.`
+      );
+    } else if (removedTypoLogsCount > 0) {
+      showToast(
+        `${slotIndex}번 칸의 '${clearedName}' 제품명과 당일 오타 기록(${removedTypoLogsCount}건)을 비웠습니다.`
+      );
+    } else {
+      showToast(`${slotIndex}번 칸의 제품명을 비웠습니다.`);
+    }
+  };
+
   const handleAdjustMachineCount = (delta: number) => {
     const storeId = activeStoreIdRef.current;
     let addedMachine: MachineConfig | null = null;
@@ -3602,6 +3890,7 @@ export default function App() {
             onUpdateSlotParLevel={handleUpdateSlotParLevel}
             onSyncSlotDailyEntry={handleSyncSlotDailyEntry}
             onRecallSlotToWarehouse={handleRecallSlotToWarehouse}
+            onClearSlotProductName={handleClearSlotProductName}
             onDeleteSupplyLog={handleDeleteSupplyLog}
             onResetDayAmounts={handleResetDailyRevenueAndSupply}
             onUpdateDailyNote={handleUpdateDailyNote}
