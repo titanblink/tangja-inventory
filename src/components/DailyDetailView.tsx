@@ -34,6 +34,7 @@ import {
   formatNumber,
   getAllStores,
   getKnownProductNames,
+  getPreviousDateStr,
   getSlotLiveMetrics,
   getSlotStockFromLogs,
   getWeekdayKo,
@@ -199,6 +200,18 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     previousSlotAlias: string;
   } | null>(null);
   const undoClearTimerRef = useRef<number | null>(null);
+  const [lockerFeedbackToast, setLockerFeedbackToast] = useState<string | null>(null);
+  const lockerFeedbackTimerRef = useRef<number | null>(null);
+  const showLockerFeedback = (msg: string) => {
+    if (lockerFeedbackTimerRef.current !== null) {
+      window.clearTimeout(lockerFeedbackTimerRef.current);
+    }
+    setLockerFeedbackToast(msg);
+    lockerFeedbackTimerRef.current = window.setTimeout(() => {
+      setLockerFeedbackToast(null);
+      lockerFeedbackTimerRef.current = null;
+    }, 3500);
+  };
   const [parDrafts, setParDrafts] = useState<Record<string, string>>({});
   const [slotDrafts, setSlotDrafts] = useState<Record<string, SlotDraft>>({});
   const [slotErrors, setSlotErrors] = useState<Record<string, string>>({});
@@ -1424,7 +1437,10 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
         computed.saved.initialQty > 0 ||
         computed.saved.supplyQty > 0 ||
         computed.saved.dispenseQty > 0 ||
-        computed.saved.auditNet !== 0;
+        computed.saved.auditNet !== 0 ||
+        computed.initNum > 0 ||
+        computed.repNum > 0 ||
+        computed.dispNum > 0;
       return {
         slotIndex: slotIdx,
         productName: computed.cleanName,
@@ -1541,6 +1557,35 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
   const selectedMachineInitial = selectedMachine
     ? (activeCycleByMachine.get(selectedMachine.id)?.initialQty ?? 0)
     : 0;
+
+  const prevDateStr = useMemo(() => getPreviousDateStr(dateStr), [dateStr]);
+  const selectedMachinePrevStats = useMemo(() => {
+    if (!selectedMachine) {
+      return { revenue: 0, hasRevenue: false, dispenseQty: 0, hasDispense: false };
+    }
+    const prevRecord = activeBranch.dailyRecords[prevDateStr];
+    const rawRev = prevRecord?.machineRevenues?.[selectedMachine.id];
+    const hasRevKey =
+      prevRecord?.machineRevenues != null &&
+      Object.prototype.hasOwnProperty.call(prevRecord.machineRevenues, selectedMachine.id);
+    const revNum = Number(rawRev) || 0;
+    const hasRevenue = hasRevKey && Number.isFinite(Number(rawRev)) && revNum > 0;
+
+    let dispenseQty = 0;
+    let hasDispenseLog = false;
+    for (const log of prevRecord?.supplyLogs ?? []) {
+      if (log.machineId !== selectedMachine.id || log.type !== 'dispense') continue;
+      hasDispenseLog = true;
+      dispenseQty += Math.max(0, Math.round(Number(log.quantity) || 0));
+    }
+
+    return {
+      revenue: hasRevenue ? Math.round(revNum) : 0,
+      hasRevenue,
+      dispenseQty,
+      hasDispense: hasDispenseLog && dispenseQty > 0,
+    };
+  }, [activeBranch.dailyRecords, prevDateStr, selectedMachine]);
 
   const currentYearMonth = dateStr.slice(0, 7);
   const currentMonthLabel = `${Number(dateStr.slice(5, 7)) || 0}월`;
@@ -2568,6 +2613,44 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                         }`}
                   </span>
                 )}
+                {selectedMachine && (
+                  <span
+                    title={`전일(${prevDateStr}) 기준 · 동일 매장 매출 및 총 배출 수량 합계`}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium font-mono-num tabular-nums text-slate-700 bg-white/90 border border-slate-200/90 rounded-lg whitespace-nowrap"
+                  >
+                    <span>
+                      전일 매출{' '}
+                      <strong
+                        className={
+                          selectedMachinePrevStats.hasRevenue
+                            ? 'text-slate-900 font-semibold'
+                            : 'text-slate-400 font-normal'
+                        }
+                      >
+                        {selectedMachinePrevStats.hasRevenue
+                          ? formatKRW(selectedMachinePrevStats.revenue)
+                          : '-'}
+                      </strong>
+                    </span>
+                    <span className="text-slate-300" aria-hidden="true">
+                      ·
+                    </span>
+                    <span>
+                      전일 배출{' '}
+                      <strong
+                        className={
+                          selectedMachinePrevStats.hasDispense
+                            ? 'text-rose-700 font-semibold'
+                            : 'text-slate-400 font-normal'
+                        }
+                      >
+                        {selectedMachinePrevStats.hasDispense
+                          ? `${formatNumber(selectedMachinePrevStats.dispenseQty)}개`
+                          : '-'}
+                      </strong>
+                    </span>
+                  </span>
+                )}
               </div>
 
               <div className="inline-flex items-center gap-1 shrink-0">
@@ -3455,10 +3538,10 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                     Boolean(dateProductName.trim()) ||
                     Boolean(cleanName) ||
                     slotStock > 0;
-                  const canDispenseOne =
-                    Boolean(cleanName) && (defaultStartingStock > 0 || repNum > 0);
+                  const lockerCurrentQty = Math.max(0, expectedRemaining);
+                  const canDispenseOne = Boolean(cleanName) && lockerCurrentQty >= 1;
                   const canDispenseAndReplenish =
-                    Boolean(cleanName) && (defaultStartingStock > 0 || repNum > 0);
+                    Boolean(cleanName) && lockerCurrentQty >= 1;
                   const canFillToOne = Boolean(cleanName) && currentNum < 1;
 
                   const lockerInitialDisplay =
@@ -3794,19 +3877,31 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                               <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                                 <button
                                   type="button"
-                                  disabled={!canDispenseOne}
+                                  aria-disabled={!canDispenseOne}
                                   onClick={() => {
+                                    if (!cleanName) {
+                                      showLockerFeedback('제품명을 먼저 입력해주세요.');
+                                      return;
+                                    }
+                                    if (lockerCurrentQty < 1) {
+                                      showLockerFeedback('현재 칸에 배출할 재고가 없습니다.');
+                                      return;
+                                    }
                                     scheduleSlotSync(
                                       selectedMachine.id,
                                       selectedSlot.slotIndex,
                                       {
-                                        currentQty: '0',
-                                        dispenseQty: '1',
-                                        replenishQty: '0',
+                                        dispenseQty: String(dispNum + 1),
+                                        currentQty: undefined,
                                       }
                                     );
+                                    showLockerFeedback(
+                                      `${selectedSlot.slotIndex}번 칸 배출 +1 반영됨 (반영 후 ${Math.max(0, lockerCurrentQty - 1)}개)`
+                                    );
                                   }}
-                                  className="px-2 py-2 rounded-lg text-[11px] font-semibold leading-tight text-center text-rose-800 bg-rose-50 hover:bg-rose-100 border border-rose-200 transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                                  className={`px-2 py-2 rounded-lg text-[11px] font-semibold leading-tight text-center text-rose-800 bg-rose-50 hover:bg-rose-100 border border-rose-200 transition-colors cursor-pointer ${
+                                    !canDispenseOne ? 'opacity-45' : ''
+                                  }`}
                                 >
                                   배출
                                   <span className="block text-[10px] font-medium text-rose-600 mt-0.5">
@@ -3816,19 +3911,32 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
 
                                 <button
                                   type="button"
-                                  disabled={!canDispenseAndReplenish}
+                                  aria-disabled={!canDispenseAndReplenish}
                                   onClick={() => {
+                                    if (!cleanName) {
+                                      showLockerFeedback('제품명을 먼저 입력해주세요.');
+                                      return;
+                                    }
+                                    if (lockerCurrentQty < 1) {
+                                      showLockerFeedback('현재 칸에 배출할 재고가 없습니다.');
+                                      return;
+                                    }
                                     scheduleSlotSync(
                                       selectedMachine.id,
                                       selectedSlot.slotIndex,
                                       {
-                                        currentQty: '0',
-                                        dispenseQty: '1',
-                                        replenishQty: '1',
+                                        dispenseQty: String(dispNum + 1),
+                                        replenishQty: String(repNum + 1),
+                                        currentQty: undefined,
                                       }
                                     );
+                                    showLockerFeedback(
+                                      `${selectedSlot.slotIndex}번 칸 배출 +1 · 동일제품 보충 +1 반영됨 (잔여 ${lockerCurrentQty}개 유지)`
+                                    );
                                   }}
-                                  className="px-2 py-2 rounded-lg text-[11px] font-semibold leading-tight text-center text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                                  className={`px-2 py-2 rounded-lg text-[11px] font-semibold leading-tight text-center text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 transition-colors cursor-pointer ${
+                                    !canDispenseAndReplenish ? 'opacity-45' : ''
+                                  }`}
                                 >
                                   배출 후
                                   <span className="block text-[10px] font-medium text-blue-600 mt-0.5">
@@ -5591,6 +5699,15 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {lockerFeedbackToast && !undoClearToast && (
+        <div
+          role="status"
+          className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 bg-slate-900 text-white text-xs font-medium rounded-xl shadow-lg whitespace-nowrap"
+        >
+          {lockerFeedbackToast}
         </div>
       )}
     </div>
