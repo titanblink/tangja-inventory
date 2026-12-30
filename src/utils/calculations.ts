@@ -628,6 +628,10 @@ export function computeDayActiveCycleByMachine(
     };
 
     if (log.type === 'recall') {
+      if (log.isMixed) {
+        // Mixed-item recall does not reset sibling products inside the slot
+        continue;
+      }
       // Recall clears the active cycle for this slot
       slotMap.set(slotKey, {
         machineId: log.machineId,
@@ -637,7 +641,7 @@ export function computeDayActiveCycleByMachine(
         replenishAmount: 0,
         dispenseQty: 0,
       });
-    } else if (log.type === 'initial' && !isAuditAdjustmentLog(log)) {
+    } else if (log.type === 'initial' && !isAuditAdjustmentLog(log) && !log.isMixed) {
       // New non-audit [초기 세팅] establishes a fresh Reset Point for this slot
       slotMap.set(slotKey, {
         machineId: log.machineId,
@@ -648,7 +652,7 @@ export function computeDayActiveCycleByMachine(
         dispenseQty: 0,
       });
     } else if (log.type === 'initial') {
-      // Audit adjustment (+initial)
+      // Audit adjustment (+initial) or mixed-product initial setup
       slotMap.set(slotKey, {
         ...prev,
         initialQty: prev.initialQty + qty,
@@ -1044,6 +1048,7 @@ export function buildSlotHistoryFromLogs(
   for (const rec of sortedRecords) {
     for (const log of sortSupplyLogsChronologically(rec.supplyLogs || [])) {
       if (log.machineId !== machineId || log.slotIndex !== slot.slotIndex) continue;
+      if (log.isMixed) continue;
 
       if (log.type === 'recall') {
         const rawRecallName = normalizeProductName(log.productName || '');
@@ -1349,7 +1354,8 @@ export function resolveSlotHistoryForDate(
       l.machineId === machineId &&
       l.slotIndex === slot.slotIndex &&
       l.type === 'initial' &&
-      !isAuditAdjustmentLog(l)
+      !isAuditAdjustmentLog(l) &&
+      !l.isMixed
     ) {
       const cleanLogName = normalizeProductName(l.productName || '');
       if (cleanLogName && !isPlaceholderSlotProductName(cleanLogName, machineId, slot.slotIndex)) {
@@ -1660,6 +1666,11 @@ export function computeBranchSlotStockMap(
         if (nameKey && !isPlaceholder) {
           entry.byProduct[nameKey] = 0;
         }
+        if (log.isMixed) {
+          // Mixed-item recall only zeroes out that specific mixed product
+          slotMap.set(slotKey, entry);
+          continue;
+        }
         const shouldClearActive =
           isPlaceholder ||
           !nameKey ||
@@ -1678,39 +1689,47 @@ export function computeBranchSlotStockMap(
         if (prodKey) {
           entry.byProduct[prodKey] = Math.max(0, (entry.byProduct[prodKey] ?? 0) - qty);
         }
-        entry.balance = Math.max(0, entry.balance - qty);
-        entry.resetOccurred = true;
-        if (entry.balance <= 0) {
-          entry.balance = 0;
-          entry.activeProductKey = '';
-          entry.activeProductName = '';
-          entry.activeUnitPrice = 0;
+        if (!log.isMixed) {
+          entry.balance = Math.max(0, entry.balance - qty);
+          entry.resetOccurred = true;
+          if (entry.balance <= 0) {
+            entry.balance = 0;
+            entry.activeProductKey = '';
+            entry.activeProductName = '';
+            entry.activeUnitPrice = 0;
+          }
         }
       } else if (log.type === 'dispense') {
         const prodKey = nameKey || entry.activeProductKey;
         if (prodKey) {
           entry.byProduct[prodKey] = Math.max(0, (entry.byProduct[prodKey] ?? 0) - qty);
         }
-        entry.balance = Math.max(0, entry.balance - qty);
+        if (!log.isMixed) {
+          entry.balance = Math.max(0, entry.balance - qty);
+        }
       } else {
         // 'initial' | 'supply' | undefined
         const prodKey = nameKey || entry.activeProductKey;
         if (prodKey) {
           entry.byProduct[prodKey] = Math.max(0, (entry.byProduct[prodKey] ?? 0) + qty);
-          entry.balance = entry.byProduct[prodKey];
-        } else if (
-          (entry.resetOccurred && entry.balance <= 0)
-        ) {
-          entry.balance = qty;
-        } else {
-          entry.balance += qty;
+          if (!log.isMixed) {
+            entry.balance = entry.byProduct[prodKey];
+          }
+        } else if (!log.isMixed) {
+          if (entry.resetOccurred && entry.balance <= 0) {
+            entry.balance = qty;
+          } else {
+            entry.balance += qty;
+          }
         }
-        entry.resetOccurred = false;
-        if (cleanName) {
+        if (!log.isMixed) {
+          entry.resetOccurred = false;
+        }
+        if (cleanName && !log.isMixed) {
           entry.activeProductKey = nameKey;
           entry.activeProductName = cleanName;
         }
-        if (unitPrice > 0) {
+        if (unitPrice > 0 && !log.isMixed) {
           entry.activeUnitPrice = unitPrice;
         }
       }
@@ -1740,6 +1759,66 @@ export function getSlotStockFromLogs(
     return Math.max(0, entry.byProduct[cleanKey] ?? 0);
   }
   return 0;
+}
+
+/**
+ * Returns ordered distinct mixed (secondary) product names active in a 1종/4종 slot on `dateStr`.
+ * Includes any product tagged `isMixed: true` that either has remaining stock on `dateStr`
+ * (carried over from D-1 or set up on D) or has non-recall logs on `dateStr`.
+ */
+export function getSlotMixedProductsForDate(
+  machineId: number,
+  slotIndex: number,
+  dailyRecords: Record<string, DailyRecord>,
+  dateStr: string,
+  primaryProductName: string,
+  stockMapAsOfDate: Map<string, BranchSlotStockState>
+): Array<{ productName: string; unitPrice: number }> {
+  const primaryKey = normalizeProductName(primaryProductName).toLowerCase();
+  const seen = new Map<string, { productName: string; unitPrice: number; hasDayLog: boolean; recalledOnDate: boolean }>();
+
+  const sortedDates = Object.keys(dailyRecords || {})
+    .filter((d) => d <= dateStr)
+    .sort((a, b) => a.localeCompare(b));
+
+  for (const d of sortedDates) {
+    const logs = sortSupplyLogsChronologically(dailyRecords[d]?.supplyLogs || []);
+    for (const log of logs) {
+      if (log.machineId !== machineId || log.slotIndex !== slotIndex) continue;
+      if (!log.isMixed) continue;
+      const clean = normalizeProductName(log.productName || '');
+      if (!clean || isPlaceholderSlotProductName(clean, machineId, slotIndex)) continue;
+      const key = clean.toLowerCase();
+      if (primaryKey && key === primaryKey) continue;
+      const unitPrice = Math.max(0, Math.round(Number(log.unitPrice) || 0));
+      const existing = seen.get(key) ?? {
+        productName: clean,
+        unitPrice,
+        hasDayLog: false,
+        recalledOnDate: false,
+      };
+      if (unitPrice > 0) existing.unitPrice = unitPrice;
+      existing.productName = clean;
+      if (log.type === 'recall') {
+        if (d === dateStr) existing.recalledOnDate = true;
+      } else if (log.type !== 'return') {
+        if (d === dateStr) {
+          existing.hasDayLog = true;
+          existing.recalledOnDate = false;
+        }
+      }
+      seen.set(key, existing);
+    }
+  }
+
+  const result: Array<{ productName: string; unitPrice: number }> = [];
+  for (const [key, info] of seen.entries()) {
+    const qty = getSlotStockFromLogs(stockMapAsOfDate, machineId, slotIndex, key);
+    if ((qty > 0 && !info.recalledOnDate) || info.hasDayLog) {
+      result.push({ productName: info.productName, unitPrice: info.unitPrice });
+    }
+  }
+  return result;
 }
 
 export const LOW_WAREHOUSE_STOCK_THRESHOLD = 5;

@@ -1146,9 +1146,369 @@ export default function App() {
       const isMatchingSlot = (l: SupplyLogItem) =>
         l.machineId === payload.machineId && l.slotIndex === payload.slotIndex;
 
+      // Dedicated isolated path for secondary mixed products inside 1종/4종 slots
+      if (payload.isMixedItem) {
+        const cleanMixedName = normalizeProductName(payload.productName);
+        if (!cleanMixedName) return prev;
+        const mixedKey = cleanMixedName.toLowerCase();
+        const isTargetMixedLog = (l: SupplyLogItem) =>
+          isMatchingSlot(l) &&
+          Boolean(l.isMixed) &&
+          l.type !== 'recall' &&
+          l.type !== 'return' &&
+          normalizeProductName(l.productName).toLowerCase() === mixedKey;
+
+        let prevInitialQty = 0;
+        let prevSupplyQty = 0;
+        let prevSupplyMorningQty = 0;
+        let prevSupplyAfternoonQty = 0;
+        let prevSupplyExtraQty = 0;
+        let prevSupplyUnlabeledQty = 0;
+        let prevDispenseQty = 0;
+        let prevAuditInitQty = 0;
+        let prevAuditDispenseQty = 0;
+        let prevLogUnitPrice = 0;
+        let existingInitialId: string | undefined;
+        let existingSupplyId: string | undefined;
+        let existingSupplyMorningId: string | undefined;
+        let existingSupplyAfternoonId: string | undefined;
+        let existingSupplyExtraId: string | undefined;
+        let existingDispenseId: string | undefined;
+        let existingAuditInitId: string | undefined;
+        let existingAuditDispenseId: string | undefined;
+        let existingInitialTs: number | undefined;
+        let existingSupplyTs: number | undefined;
+        let existingSupplyMorningTs: number | undefined;
+        let existingSupplyAfternoonTs: number | undefined;
+        let existingSupplyExtraTs: number | undefined;
+        let existingDispenseTs: number | undefined;
+        let existingAuditInitTs: number | undefined;
+        let existingAuditDispenseTs: number | undefined;
+
+        for (const l of logs) {
+          if (!isTargetMixedLog(l)) continue;
+          const q = Math.max(0, Math.round(Number(l.quantity) || 0));
+          const logTs =
+            typeof l.createdAt === 'number' && Number.isFinite(l.createdAt) && l.createdAt > 0
+              ? l.createdAt
+              : undefined;
+          if ((Number(l.unitPrice) || 0) > 0) prevLogUnitPrice = Math.round(Number(l.unitPrice));
+          if (isAuditAdjustmentLog(l)) {
+            if (l.type === 'dispense') {
+              prevAuditDispenseQty += q;
+              if (!existingAuditDispenseId) {
+                existingAuditDispenseId = l.id;
+                existingAuditDispenseTs = logTs;
+              }
+            } else {
+              prevAuditInitQty += q;
+              if (!existingAuditInitId) {
+                existingAuditInitId = l.id;
+                existingAuditInitTs = logTs;
+              }
+            }
+          } else if (l.type === 'initial') {
+            prevInitialQty += q;
+            if (!existingInitialId) {
+              existingInitialId = l.id;
+              existingInitialTs = logTs;
+            }
+          } else if (l.type === 'dispense') {
+            prevDispenseQty += q;
+            if (!existingDispenseId) {
+              existingDispenseId = l.id;
+              existingDispenseTs = logTs;
+            }
+          } else if (!l.type || l.type === 'supply') {
+            prevSupplyQty += q;
+            const timeSlot = parseSupplyTimeSlot(l);
+            if (timeSlot === 'morning') {
+              prevSupplyMorningQty += q;
+              if (!existingSupplyMorningId) {
+                existingSupplyMorningId = l.id;
+                existingSupplyMorningTs = logTs;
+              }
+            } else if (timeSlot === 'afternoon') {
+              prevSupplyAfternoonQty += q;
+              if (!existingSupplyAfternoonId) {
+                existingSupplyAfternoonId = l.id;
+                existingSupplyAfternoonTs = logTs;
+              }
+            } else if (timeSlot === 'extra') {
+              prevSupplyExtraQty += q;
+              if (!existingSupplyExtraId) {
+                existingSupplyExtraId = l.id;
+                existingSupplyExtraTs = logTs;
+              }
+            } else {
+              prevSupplyUnlabeledQty += q;
+              if (!existingSupplyId) {
+                existingSupplyId = l.id;
+                existingSupplyTs = logTs;
+              }
+            }
+          }
+        }
+
+        const hasSupplyBreakdown = payload.supplyBreakdown !== undefined;
+        const targetSupplyMorning = hasSupplyBreakdown
+          ? Math.max(0, Math.round(Number(payload.supplyBreakdown!.morning) || 0))
+          : prevSupplyMorningQty;
+        const targetSupplyAfternoon = hasSupplyBreakdown
+          ? Math.max(0, Math.round(Number(payload.supplyBreakdown!.afternoon) || 0))
+          : prevSupplyAfternoonQty;
+        const targetSupplyExtra = hasSupplyBreakdown
+          ? Math.max(0, Math.round(Number(payload.supplyBreakdown!.extra) || 0))
+          : prevSupplyExtraQty;
+
+        const targetInitial =
+          payload.initialQty !== undefined
+            ? Math.max(0, Math.round(Number(payload.initialQty) || 0))
+            : prevInitialQty;
+        const targetSupply = hasSupplyBreakdown
+          ? targetSupplyMorning + targetSupplyAfternoon + targetSupplyExtra
+          : payload.replenishQty !== undefined
+            ? Math.max(0, Math.round(Number(payload.replenishQty) || 0))
+            : prevSupplyQty;
+        const targetDispense =
+          payload.dispenseQty !== undefined
+            ? Math.max(0, Math.round(Number(payload.dispenseQty) || 0))
+            : prevDispenseQty;
+
+        const prevLogMap = computeBranchSlotStockMap(branch, dateStr);
+        const prevProductBalance = getSlotStockFromLogs(
+          prevLogMap,
+          payload.machineId,
+          payload.slotIndex,
+          cleanMixedName
+        );
+        const prevAuditNet = prevAuditInitQty - prevAuditDispenseQty;
+        const deltaInitial = targetInitial - prevInitialQty;
+        const currentStartingWithAudit = Math.max(
+          0,
+          prevProductBalance - prevSupplyQty + prevDispenseQty
+        );
+        const preAuditStartingStock = Math.max(
+          0,
+          currentStartingWithAudit - prevAuditNet + deltaInitial
+        );
+        const targetAuditNet =
+          payload.currentQty !== undefined
+            ? Math.max(0, Math.round(Number(payload.currentQty) || 0)) - preAuditStartingStock
+            : prevAuditNet;
+        const targetAuditInit = targetAuditNet > 0 ? targetAuditNet : 0;
+        const targetAuditDispense = targetAuditNet < 0 ? -targetAuditNet : 0;
+
+        const effectiveStarting =
+          payload.currentQty !== undefined
+            ? Math.max(0, Math.round(Number(payload.currentQty) || 0))
+            : Math.max(0, currentStartingWithAudit + deltaInitial);
+        const stockAfterSupply = effectiveStarting + targetSupply;
+        if (targetDispense > stockAfterSupply) {
+          blockedError = `배출수량이 현재 수량과 보충수량 합계(${stockAfterSupply.toLocaleString('ko-KR')}개)보다 많아 반영할 수 없습니다.`;
+          return prev;
+        }
+
+        const autoPrice = lookupProductUnitPrice(cleanMixedName, prev);
+        const resolvedUnitPrice =
+          payload.unitPrice > 0
+            ? Math.max(0, Math.round(Number(payload.unitPrice) || 0))
+            : autoPrice !== null
+              ? autoPrice
+              : prevLogUnitPrice;
+
+        const ts = Date.now();
+        const keptLogs = logs.filter((l) => !isTargetMixedLog(l));
+        const rebuilt: SupplyLogItem[] = [];
+        if (targetInitial > 0) {
+          rebuilt.push({
+            id: existingInitialId || `minit-${ts}-${payload.slotIndex}`,
+            machineId: payload.machineId,
+            slotIndex: payload.slotIndex,
+            productName: cleanMixedName,
+            quantity: targetInitial,
+            unitPrice: resolvedUnitPrice,
+            totalAmount: targetInitial * resolvedUnitPrice,
+            type: 'initial',
+            isMixed: true,
+            createdAt: existingInitialTs ?? ts,
+          });
+        }
+        if (targetAuditInit > 0) {
+          rebuilt.push({
+            id: existingAuditInitId || `madj-init-${ts}-${payload.slotIndex}`,
+            machineId: payload.machineId,
+            slotIndex: payload.slotIndex,
+            productName: cleanMixedName,
+            quantity: targetAuditInit,
+            unitPrice: resolvedUnitPrice,
+            totalAmount: targetAuditInit * resolvedUnitPrice,
+            type: 'initial',
+            memo: AUDIT_LOG_MEMO_PREFIX,
+            isMixed: true,
+            createdAt: existingAuditInitTs ?? ts + 1,
+          });
+        }
+        if (hasSupplyBreakdown) {
+          if (targetSupplyMorning > 0) {
+            rebuilt.push({
+              id: existingSupplyMorningId || existingSupplyId || `msup-am-${ts}-${payload.slotIndex}`,
+              machineId: payload.machineId,
+              slotIndex: payload.slotIndex,
+              productName: cleanMixedName,
+              quantity: targetSupplyMorning,
+              unitPrice: resolvedUnitPrice,
+              totalAmount: targetSupplyMorning * resolvedUnitPrice,
+              type: 'supply',
+              memo: SUPPLY_SLOT_MEMOS.morning,
+              isMixed: true,
+              createdAt: existingSupplyMorningTs ?? existingSupplyTs ?? ts + 2,
+            });
+          }
+          if (targetSupplyAfternoon > 0) {
+            rebuilt.push({
+              id: existingSupplyAfternoonId || `msup-pm-${ts}-${payload.slotIndex}`,
+              machineId: payload.machineId,
+              slotIndex: payload.slotIndex,
+              productName: cleanMixedName,
+              quantity: targetSupplyAfternoon,
+              unitPrice: resolvedUnitPrice,
+              totalAmount: targetSupplyAfternoon * resolvedUnitPrice,
+              type: 'supply',
+              memo: SUPPLY_SLOT_MEMOS.afternoon,
+              isMixed: true,
+              createdAt: existingSupplyAfternoonTs ?? ts + 3,
+            });
+          }
+          if (targetSupplyExtra > 0) {
+            rebuilt.push({
+              id: existingSupplyExtraId || `msup-ex-${ts}-${payload.slotIndex}`,
+              machineId: payload.machineId,
+              slotIndex: payload.slotIndex,
+              productName: cleanMixedName,
+              quantity: targetSupplyExtra,
+              unitPrice: resolvedUnitPrice,
+              totalAmount: targetSupplyExtra * resolvedUnitPrice,
+              type: 'supply',
+              memo: SUPPLY_SLOT_MEMOS.extra,
+              isMixed: true,
+              createdAt: existingSupplyExtraTs ?? ts + 4,
+            });
+          }
+        } else if (targetSupply > 0) {
+          rebuilt.push({
+            id: existingSupplyId || `msup-${ts}-${payload.slotIndex}`,
+            machineId: payload.machineId,
+            slotIndex: payload.slotIndex,
+            productName: cleanMixedName,
+            quantity: targetSupply,
+            unitPrice: resolvedUnitPrice,
+            totalAmount: targetSupply * resolvedUnitPrice,
+            type: 'supply',
+            isMixed: true,
+            createdAt: existingSupplyTs ?? ts + 2,
+          });
+        }
+        if (targetDispense > 0) {
+          rebuilt.push({
+            id: existingDispenseId || `mdisp-${ts}-${payload.slotIndex}`,
+            machineId: payload.machineId,
+            slotIndex: payload.slotIndex,
+            productName: cleanMixedName,
+            quantity: targetDispense,
+            unitPrice: resolvedUnitPrice,
+            totalAmount: targetDispense * resolvedUnitPrice,
+            type: 'dispense',
+            isMixed: true,
+            createdAt: existingDispenseTs ?? ts + 5,
+          });
+        }
+        if (targetAuditDispense > 0) {
+          rebuilt.push({
+            id: existingAuditDispenseId || `madj-disp-${ts}-${payload.slotIndex}`,
+            machineId: payload.machineId,
+            slotIndex: payload.slotIndex,
+            productName: cleanMixedName,
+            quantity: targetAuditDispense,
+            unitPrice: resolvedUnitPrice,
+            totalAmount: targetAuditDispense * resolvedUnitPrice,
+            type: 'dispense',
+            memo: AUDIT_LOG_MEMO_PREFIX,
+            isMixed: true,
+            createdAt: existingAuditDispenseTs ?? ts + 6,
+          });
+        }
+
+        const supplyBreakdownChanged =
+          hasSupplyBreakdown &&
+          (targetSupplyMorning !== prevSupplyMorningQty + prevSupplyUnlabeledQty ||
+            targetSupplyAfternoon !== prevSupplyAfternoonQty ||
+            targetSupplyExtra !== prevSupplyExtraQty);
+        const mixedDeltaDispense =
+          targetDispense - prevDispenseQty + (targetAuditDispense - prevAuditDispenseQty);
+        const changed =
+          deltaInitial !== 0 ||
+          targetSupply !== prevSupplyQty ||
+          targetDispense !== prevDispenseQty ||
+          targetAuditInit !== prevAuditInitQty ||
+          targetAuditDispense !== prevAuditDispenseQty ||
+          supplyBreakdownChanged ||
+          (rebuilt.length > 0 && resolvedUnitPrice !== prevLogUnitPrice);
+
+        if (!changed) return prev;
+
+        updatedRecord = {
+          ...existingRecord,
+          supplyLogs: [...keptLogs, ...rebuilt],
+        };
+        didMutate = true;
+
+        return mutateActiveBranch(prev, (b) => {
+          const nextMachines =
+            mixedDeltaDispense === 0
+              ? b.machines
+              : b.machines.map((m) => {
+                  if (m.id !== payload.machineId) return m;
+                  const nextSlots = m.slots.map((s) => {
+                    if (s.slotIndex !== payload.slotIndex) return s;
+                    const metrics = getSlotLiveMetrics(s, dateStr);
+                    const nextDatePicked = Math.max(0, metrics.todayPicked + mixedDeltaDispense);
+                    const basePickedHistory = {
+                      ...(s.pickedHistory ??
+                        (s.pickedDate && s.todayPicked ? { [s.pickedDate]: s.todayPicked } : {})),
+                    };
+                    if (nextDatePicked > 0) basePickedHistory[dateStr] = nextDatePicked;
+                    else delete basePickedHistory[dateStr];
+                    return {
+                      ...s,
+                      todayPicked: nextDatePicked,
+                      totalPicked: Math.max(nextDatePicked, metrics.totalPicked + mixedDeltaDispense),
+                      pickedDate: nextDatePicked > 0 ? dateStr : s.pickedDate || '',
+                      pickedHistory: basePickedHistory,
+                    };
+                  });
+                  updatedMachine = { ...m, slots: nextSlots };
+                  return updatedMachine;
+                });
+
+          return {
+            ...b,
+            machines: nextMachines,
+            dailyRecords: {
+              ...b.dailyRecords,
+              [dateStr]: updatedRecord!,
+            },
+          };
+        });
+      }
+
       let lastCycleResetIdx = -1;
       for (let i = logs.length - 1; i >= 0; i--) {
-        if (isMatchingSlot(logs[i]) && (logs[i].type === 'recall' || logs[i].type === 'return')) {
+        if (
+          isMatchingSlot(logs[i]) &&
+          !logs[i].isMixed &&
+          (logs[i].type === 'recall' || logs[i].type === 'return')
+        ) {
           lastCycleResetIdx = i;
           break;
         }
@@ -1172,6 +1532,7 @@ export default function App() {
 
       const isActiveCycleLog = (l: SupplyLogItem, idx: number) => {
         if (!isMatchingSlot(l) || idx <= lastCycleResetIdx) return false;
+        if (l.isMixed) return false;
         if (l.type === 'recall' || l.type === 'return') return false;
         const lk = normalizeProductName(l.productName).toLowerCase();
         if (isNewInitialProductSwitch || !oldSlotName) {
@@ -2263,6 +2624,94 @@ export default function App() {
     } else {
       showToast(`${slotIndex}번 칸의 제품명을 비웠습니다.`);
     }
+  };
+
+  const handleRemoveMixedProduct = (
+    dateStr: string,
+    machineId: number,
+    slotIndex: number,
+    productName: string
+  ) => {
+    const storeId = activeStoreIdRef.current;
+    const cleanName = normalizeProductName(productName);
+    if (!cleanName) return;
+    const targetKey = cleanName.toLowerCase();
+    let updatedRecord: DailyRecord | null = null;
+    let recallQtyDone = 0;
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        const stockMap = computeBranchSlotStockMap(branch, dateStr);
+        const remainingStock = getSlotStockFromLogs(stockMap, machineId, slotIndex, cleanName);
+        const existingRecord = branch.dailyRecords[dateStr] ?? {
+          date: dateStr,
+          machineRevenues: {},
+          supplyLogs: [],
+        };
+        const logs = existingRecord.supplyLogs ?? [];
+        const hasEarlierLogs = Object.entries(branch.dailyRecords).some(([d, rec]) => {
+          if (d >= dateStr) return false;
+          return (rec.supplyLogs || []).some(
+            (l) =>
+              l.machineId === machineId &&
+              l.slotIndex === slotIndex &&
+              Boolean(l.isMixed) &&
+              normalizeProductName(l.productName).toLowerCase() === targetKey
+          );
+        });
+
+        if (!hasEarlierLogs) {
+          const filtered = logs.filter(
+            (l) =>
+              !(
+                l.machineId === machineId &&
+                l.slotIndex === slotIndex &&
+                Boolean(l.isMixed) &&
+                normalizeProductName(l.productName).toLowerCase() === targetKey
+              )
+          );
+          if (filtered.length === logs.length) return branch;
+          updatedRecord = { ...existingRecord, supplyLogs: filtered };
+        } else {
+          const unitPrice = lookupProductUnitPrice(cleanName, prev) ?? 0;
+          recallQtyDone = Math.max(0, remainingStock);
+          const recallLog: SupplyLogItem = {
+            id: `mrec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            machineId,
+            slotIndex,
+            productName: cleanName,
+            quantity: recallQtyDone,
+            unitPrice,
+            totalAmount: recallQtyDone * unitPrice,
+            type: 'recall',
+            memo: '혼합 품목 제거 회수',
+            isMixed: true,
+            createdAt: Date.now(),
+          };
+          updatedRecord = {
+            ...existingRecord,
+            supplyLogs: [...logs, recallLog],
+          };
+        }
+
+        return {
+          ...branch,
+          dailyRecords: {
+            ...branch.dailyRecords,
+            [dateStr]: updatedRecord!,
+          },
+        };
+      })
+    );
+
+    if (user && updatedRecord) {
+      syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
+    }
+    showToast(
+      recallQtyDone > 0
+        ? `${slotIndex}번 칸 혼합 품목 '${cleanName}' ${recallQtyDone}개를 회수하고 제거했습니다.`
+        : `${slotIndex}번 칸 혼합 품목 '${cleanName}'을 제거했습니다.`
+    );
   };
 
   const handleAdjustMachineCount = (delta: number) => {
@@ -3891,6 +4340,7 @@ export default function App() {
             onSyncSlotDailyEntry={handleSyncSlotDailyEntry}
             onRecallSlotToWarehouse={handleRecallSlotToWarehouse}
             onClearSlotProductName={handleClearSlotProductName}
+            onRemoveMixedProduct={handleRemoveMixedProduct}
             onDeleteSupplyLog={handleDeleteSupplyLog}
             onResetDayAmounts={handleResetDailyRevenueAndSupply}
             onUpdateDailyNote={handleUpdateDailyNote}

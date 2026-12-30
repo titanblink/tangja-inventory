@@ -63,6 +63,7 @@ export interface SupplyLogItem {
   type?: 'initial' | 'supply' | 'return' | 'recall' | 'dispense'; // 'initial' (초기 세팅) | 'supply' (추가 보충) | 'return' (반납/회수) | 'recall' (창고 회수 - 원가 무관) | 'dispense' (배출/판매)
   memo?: string;
   createdAt?: number; // Unix ms timestamp for chronological intra-day ordering & reset points
+  isMixed?: boolean; // 한 칸 내 혼합 투입(보조 품목) 로그 여부
 }
 
 export interface DailyRecord {
@@ -230,6 +231,7 @@ export interface SlotDailyAutoSyncPayload {
   dispenseQty?: number;
   parLevel?: number;
   slotAlias?: string;
+  isMixedItem?: boolean; // true when syncing a secondary mixed product inside a 1종/4종 slot
 }
 
 export interface AutoSyncResult {

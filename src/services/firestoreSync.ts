@@ -158,6 +158,7 @@ function sanitizeDailyLedgerPayload(uid: string, record: DailyRecord) {
     ...(typeof log.createdAt === 'number' && Number.isFinite(log.createdAt) && log.createdAt > 0
       ? { createdAt: Math.round(log.createdAt) }
       : {}),
+    ...(log.isMixed ? { isMixed: true } : {}),
   }));
 
   return {

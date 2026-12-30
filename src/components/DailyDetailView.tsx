@@ -13,6 +13,7 @@ import {
   Check,
   Smartphone,
   Monitor,
+  Plus,
 } from 'lucide-react';
 import type {
   AppState,
@@ -36,6 +37,7 @@ import {
   getKnownProductNames,
   getPreviousDateStr,
   getSlotLiveMetrics,
+  getSlotMixedProductsForDate,
   getSlotStockFromLogs,
   getWeekdayKo,
   isAuditAdjustmentLog,
@@ -57,6 +59,11 @@ import {
   type LockerMinimapSlotItem,
   type LockerZoneFilter,
 } from './LockerMinimap';
+import {
+  MixedSlotItemsSection,
+  type MixedSlotItemDraft,
+  type MixedSlotResolvedItem,
+} from './MixedSlotItemsSection';
 
 const DAILY_MACHINE_TYPE_LABELS: Record<MachineType, string> = {
   single: '1종',
@@ -120,6 +127,12 @@ interface DailyDetailViewProps {
       recallQty?: number;
     }
   ) => void;
+  onRemoveMixedProduct: (
+    dateStr: string,
+    machineId: number,
+    slotIndex: number,
+    productName: string
+  ) => void;
   onDeleteSupplyLog: (dateStr: string, logId: string) => void;
   onResetDayAmounts: (dateStr: string) => void;
   onUpdateDailyNote: (dateStr: string, note: string) => void;
@@ -138,6 +151,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
   onSyncSlotDailyEntry,
   onRecallSlotToWarehouse,
   onClearSlotProductName,
+  onRemoveMixedProduct,
   onDeleteSupplyLog,
   onResetDayAmounts,
   onUpdateDailyNote,
@@ -217,6 +231,13 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
   const [slotErrors, setSlotErrors] = useState<Record<string, string>>({});
   // Remembers slots where user explicitly typed morning count === 전일 잔여 (so UI shows that number instead of reverting to blank)
   const [sameCountCheckedMap, setSameCountCheckedMap] = useState<Record<string, string>>({});
+  // Mixed-product (2+ items inside a single 1종/4종 slot) local draft state
+  const [mixedDrafts, setMixedDrafts] = useState<Record<string, MixedSlotItemDraft>>({});
+  const [mixedErrors, setMixedErrors] = useState<Record<string, string>>({});
+  const [mixedNewRowsBySlot, setMixedNewRowsBySlot] = useState<Record<string, string[]>>({});
+  const mixedDraftsRef = useRef<Record<string, MixedSlotItemDraft>>({});
+  const mixedTimersRef = useRef<Record<string, number>>({});
+  const mixedSeqRef = useRef(0);
 
   const activeMachines = useMemo(
     () =>
@@ -297,6 +318,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     const activeKeysBySlot = new Map<string, Set<string>>();
 
     for (const log of sortSupplyLogsChronologically(supplyLogs)) {
+      if (log.isMixed) continue;
       const slotPrefix = `${log.machineId}::${log.slotIndex}`;
       if (log.type === 'recall' || log.type === 'return') {
         const existingKeys = activeKeysBySlot.get(slotPrefix);
@@ -327,6 +349,62 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       }
       keySet.add(fullKey);
 
+      const prev = map.get(fullKey) ?? {
+        initialQty: 0,
+        supplyQty: 0,
+        supplyMorning: 0,
+        supplyAfternoon: 0,
+        supplyExtra: 0,
+        supplyUnlabeled: 0,
+        dispenseQty: 0,
+        auditNet: 0,
+      };
+      const qty = Math.max(0, Math.round(Number(log.quantity) || 0));
+      if (isAuditAdjustmentLog(log)) {
+        const delta = log.type === 'dispense' ? -qty : qty;
+        map.set(fullKey, { ...prev, auditNet: prev.auditNet + delta });
+      } else if (log.type === 'initial') {
+        map.set(fullKey, { ...prev, initialQty: qty });
+      } else if (log.type === 'dispense') {
+        map.set(fullKey, { ...prev, dispenseQty: prev.dispenseQty + qty });
+      } else if (!log.type || log.type === 'supply') {
+        const timeSlot = parseSupplyTimeSlot(log);
+        map.set(fullKey, {
+          ...prev,
+          supplyQty: prev.supplyQty + qty,
+          supplyMorning: prev.supplyMorning + (timeSlot === 'morning' ? qty : 0),
+          supplyAfternoon: prev.supplyAfternoon + (timeSlot === 'afternoon' ? qty : 0),
+          supplyExtra: prev.supplyExtra + (timeSlot === 'extra' ? qty : 0),
+          supplyUnlabeled: prev.supplyUnlabeled + (timeSlot === null ? qty : 0),
+        });
+      }
+    }
+    return map;
+  }, [supplyLogs]);
+
+  const mixedDayLogsBySlotProduct = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        initialQty: number;
+        supplyQty: number;
+        supplyMorning: number;
+        supplyAfternoon: number;
+        supplyExtra: number;
+        supplyUnlabeled: number;
+        dispenseQty: number;
+        auditNet: number;
+      }
+    >();
+    for (const log of sortSupplyLogsChronologically(supplyLogs)) {
+      if (!log.isMixed) continue;
+      const prodKey = normalizeProductName(log.productName || '').toLowerCase();
+      if (!prodKey) continue;
+      const fullKey = `${log.machineId}::${log.slotIndex}::${prodKey}`;
+      if (log.type === 'recall' || log.type === 'return') {
+        map.delete(fullKey);
+        continue;
+      }
       const prev = map.get(fullKey) ?? {
         initialQty: 0,
         supplyQty: 0,
@@ -407,8 +485,10 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     state,
     panelTab,
     dayLogsBySlotProduct,
+    mixedDayLogsBySlotProduct,
     onSyncSlotDailyEntry,
     onUpdateSlotParLevel,
+    onRemoveMixedProduct,
   });
   latestContextRef.current = {
     dateStr,
@@ -416,8 +496,10 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     state,
     panelTab,
     dayLogsBySlotProduct,
+    mixedDayLogsBySlotProduct,
     onSyncSlotDailyEntry,
     onUpdateSlotParLevel,
+    onRemoveMixedProduct,
   };
 
   const clearAllPendingDraftsAndTimers = () => {
@@ -427,13 +509,21 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     for (const id of Object.values(parTimersRef.current)) {
       window.clearTimeout(id);
     }
+    for (const id of Object.values(mixedTimersRef.current)) {
+      window.clearTimeout(id);
+    }
     timersRef.current = {};
     parTimersRef.current = {};
+    mixedTimersRef.current = {};
     slotDraftsRef.current = {};
     parDraftsRef.current = {};
+    mixedDraftsRef.current = {};
     setSlotDrafts({});
     setSlotErrors({});
     setParDrafts({});
+    setMixedDrafts({});
+    setMixedErrors({});
+    setMixedNewRowsBySlot({});
     setSameCountCheckedMap({});
     setRecallModal(null);
   };
@@ -447,8 +537,12 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       for (const id of Object.values(parTimersRef.current)) {
         window.clearTimeout(id);
       }
+      for (const id of Object.values(mixedTimersRef.current)) {
+        window.clearTimeout(id);
+      }
       timersRef.current = {};
       parTimersRef.current = {};
+      mixedTimersRef.current = {};
     };
   }, [dateStr, storeScopeKey]);
 
@@ -688,6 +782,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       for (let i = ctxLogs.length - 1; i >= 0; i--) {
         const l = ctxLogs[i];
         if (
+          !l.isMixed &&
           l.machineId === machineId &&
           l.slotIndex === slotIndex &&
           (l.type === 'recall' || l.type === 'return')
@@ -701,6 +796,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       let ctxAuditNet = 0;
       for (let i = ctxResetIdx + 1; i < ctxLogs.length; i++) {
         const l = ctxLogs[i];
+        if (l.isMixed) continue;
         if (l.machineId !== machineId || l.slotIndex !== slotIndex) continue;
         if (l.type === 'recall' || l.type === 'return') continue;
         const lk = normalizeProductName(l.productName || '').toLowerCase();
@@ -733,6 +829,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       for (let i = ctxLogs.length - 1; i >= 0; i--) {
         const l = ctxLogs[i];
         if (
+          !l.isMixed &&
           l.machineId === machineId &&
           l.slotIndex === slotIndex &&
           (l.type === 'recall' || l.type === 'return')
@@ -747,6 +844,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       let prevUnlabeled = 0;
       for (let i = ctxResetIdx + 1; i < ctxLogs.length; i++) {
         const l = ctxLogs[i];
+        if (l.isMixed) continue;
         if (l.machineId !== machineId || l.slotIndex !== slotIndex) continue;
         if (l.type === 'recall' || l.type === 'return') continue;
         if (isAuditAdjustmentLog(l)) continue;
@@ -835,6 +933,301 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     });
   };
 
+  const flushMixedItemSync = (fullItemKey: string) => {
+    if (mixedTimersRef.current[fullItemKey] !== undefined) {
+      window.clearTimeout(mixedTimersRef.current[fullItemKey]);
+      delete mixedTimersRef.current[fullItemKey];
+    }
+    const currentDraft = mixedDraftsRef.current[fullItemKey];
+    if (!currentDraft) return;
+    delete mixedDraftsRef.current[fullItemKey];
+
+    const ctx = latestContextRef.current;
+    const prefix = `${ctx.storeScopeKey}::${ctx.dateStr}::`;
+    if (!fullItemKey.startsWith(prefix)) return;
+    const rest = fullItemKey.slice(prefix.length).split('::');
+    const machineId = Number(rest[0]);
+    const slotIndex = Number(rest[1]);
+    const rawItemId = rest.slice(2).join('::');
+    if (!Number.isFinite(machineId) || !Number.isFinite(slotIndex)) return;
+
+    const isPersistedKey = rawItemId.startsWith('p:');
+    const persistedName = isPersistedKey ? rawItemId.slice(2) : '';
+    const productName =
+      currentDraft.productName !== undefined ? currentDraft.productName : persistedName;
+    const cleanName = normalizeProductName(productName);
+    const hasPositiveQty =
+      (currentDraft.initialQty !== undefined && Number(currentDraft.initialQty) > 0) ||
+      (currentDraft.dispenseQty !== undefined && Number(currentDraft.dispenseQty) > 0) ||
+      (currentDraft.replenishMorning !== undefined && Number(currentDraft.replenishMorning) > 0) ||
+      (currentDraft.replenishAfternoon !== undefined && Number(currentDraft.replenishAfternoon) > 0) ||
+      (currentDraft.replenishExtra !== undefined && Number(currentDraft.replenishExtra) > 0);
+    const hasAnyQtyDraft =
+      currentDraft.initialQty !== undefined ||
+      currentDraft.dispenseQty !== undefined ||
+      currentDraft.currentQty !== undefined ||
+      currentDraft.replenishMorning !== undefined ||
+      currentDraft.replenishAfternoon !== undefined ||
+      currentDraft.replenishExtra !== undefined;
+
+    if (!cleanName) {
+      mixedDraftsRef.current[fullItemKey] = currentDraft;
+      setMixedDrafts((prev) => ({ ...prev, [fullItemKey]: currentDraft }));
+      if (hasPositiveQty) {
+        setMixedErrors((prev) => ({
+          ...prev,
+          [fullItemKey]: '혼합 제품명을 먼저 입력해주세요.',
+        }));
+      }
+      return;
+    }
+
+    const nameKey = cleanName.toLowerCase();
+    const saved = ctx.mixedDayLogsBySlotProduct.get(
+      `${machineId}::${slotIndex}::${nameKey}`
+    ) ?? {
+      initialQty: 0,
+      supplyQty: 0,
+      supplyMorning: 0,
+      supplyAfternoon: 0,
+      supplyExtra: 0,
+      supplyUnlabeled: 0,
+      dispenseQty: 0,
+      auditNet: 0,
+    };
+
+    if (
+      ctx.panelTab === 'initial' &&
+      saved.initialQty === 0 &&
+      (currentDraft.initialQty === undefined ||
+        currentDraft.initialQty.trim() === '' ||
+        Number(currentDraft.initialQty) === 0) &&
+      !hasPositiveQty
+    ) {
+      mixedDraftsRef.current[fullItemKey] = currentDraft;
+      setMixedDrafts((prev) => ({ ...prev, [fullItemKey]: currentDraft }));
+      return;
+    }
+
+    if (!isPersistedKey && !hasAnyQtyDraft) {
+      mixedDraftsRef.current[fullItemKey] = currentDraft;
+      setMixedDrafts((prev) => ({ ...prev, [fullItemKey]: currentDraft }));
+      return;
+    }
+
+    const autoPrice = lookupProductUnitPrice(cleanName, ctx.state);
+    const unitPrice =
+      currentDraft.unitPrice !== undefined && currentDraft.unitPrice !== ''
+        ? Math.max(0, Math.round(Number(currentDraft.unitPrice) || 0))
+        : autoPrice !== null
+          ? autoPrice
+          : 0;
+
+    let syncCurrentQty: number | undefined;
+    if (
+      currentDraft.currentQty !== undefined &&
+      currentDraft.currentQty.trim() !== ''
+    ) {
+      const counted = Math.max(0, Math.round(Number(currentDraft.currentQty) || 0));
+      const allStoresCtx = getAllStores(ctx.state);
+      const activeIdCtx = ctx.state.activeStoreId || allStoresCtx[0]?.id || 'primary';
+      const activeBranchCtx = allStoresCtx.find((b) => b.id === activeIdCtx) ?? allStoresCtx[0];
+      const ctxStockMap = computeBranchSlotStockMap(activeBranchCtx, ctx.dateStr);
+      const ctxSlotStock = getSlotStockFromLogs(ctxStockMap, machineId, slotIndex, cleanName);
+      const ctxPreAuditStarting = Math.max(
+        0,
+        ctxSlotStock - saved.auditNet - saved.supplyQty + saved.dispenseQty
+      );
+      syncCurrentQty = Math.max(ctxPreAuditStarting, counted);
+    }
+
+    const hasSupplyBreakdownDraft =
+      currentDraft.replenishMorning !== undefined ||
+      currentDraft.replenishAfternoon !== undefined ||
+      currentDraft.replenishExtra !== undefined;
+    let supplyBreakdown: { morning: number; afternoon: number; extra: number } | undefined;
+    if (hasSupplyBreakdownDraft) {
+      const morning =
+        currentDraft.replenishMorning !== undefined
+          ? Math.max(0, Math.round(Number(currentDraft.replenishMorning) || 0))
+          : saved.supplyMorning + saved.supplyUnlabeled;
+      const afternoon =
+        currentDraft.replenishAfternoon !== undefined
+          ? Math.max(0, Math.round(Number(currentDraft.replenishAfternoon) || 0))
+          : saved.supplyAfternoon;
+      const extra =
+        currentDraft.replenishExtra !== undefined
+          ? Math.max(0, Math.round(Number(currentDraft.replenishExtra) || 0))
+          : saved.supplyExtra;
+      supplyBreakdown = { morning, afternoon, extra };
+    }
+
+    const result = ctx.onSyncSlotDailyEntry(ctx.dateStr, {
+      machineId,
+      slotIndex,
+      productName: cleanName,
+      unitPrice,
+      isMixedItem: true,
+      ...(syncCurrentQty !== undefined ? { currentQty: syncCurrentQty } : {}),
+      ...(supplyBreakdown !== undefined
+        ? {
+            supplyBreakdown,
+            replenishQty:
+              supplyBreakdown.morning +
+              supplyBreakdown.afternoon +
+              supplyBreakdown.extra,
+          }
+        : {}),
+      ...(currentDraft.dispenseQty !== undefined
+        ? { dispenseQty: Math.max(0, Math.round(Number(currentDraft.dispenseQty) || 0)) }
+        : {}),
+      ...(currentDraft.initialQty !== undefined
+        ? { initialQty: Math.max(0, Math.round(Number(currentDraft.initialQty) || 0)) }
+        : {}),
+    });
+
+    if (!result.ok) {
+      mixedDraftsRef.current[fullItemKey] = currentDraft;
+      setMixedDrafts((prev) => ({ ...prev, [fullItemKey]: currentDraft }));
+      setMixedErrors((prev) => ({
+        ...prev,
+        [fullItemKey]: result.error || '혼합 제품 저장에 실패했습니다.',
+      }));
+      return;
+    }
+
+    setMixedDrafts((prev) => {
+      if (!(fullItemKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[fullItemKey];
+      return next;
+    });
+    setMixedErrors((prev) => {
+      if (!(fullItemKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[fullItemKey];
+      return next;
+    });
+
+    if (!isPersistedKey) {
+      const slotKey = `${ctx.storeScopeKey}::${ctx.dateStr}::${machineId}::${slotIndex}`;
+      setMixedNewRowsBySlot((prev) => {
+        const list = prev[slotKey];
+        if (!list) return prev;
+        const filtered = list.filter((id) => id !== rawItemId);
+        const next = { ...prev };
+        if (filtered.length > 0) next[slotKey] = filtered;
+        else delete next[slotKey];
+        return next;
+      });
+    }
+  };
+
+  const scheduleMixedItemSync = (
+    fullItemKey: string,
+    patch: Partial<MixedSlotItemDraft>,
+    options?: { skipDebounce?: boolean; immediate?: boolean }
+  ) => {
+    const nextDraft: MixedSlotItemDraft = {
+      ...(mixedDraftsRef.current[fullItemKey] ?? {}),
+      ...patch,
+    };
+    mixedDraftsRef.current[fullItemKey] = nextDraft;
+    setMixedDrafts((prev) => ({ ...prev, [fullItemKey]: nextDraft }));
+    setMixedErrors((prev) => {
+      if (!(fullItemKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[fullItemKey];
+      return next;
+    });
+
+    if (mixedTimersRef.current[fullItemKey] !== undefined) {
+      window.clearTimeout(mixedTimersRef.current[fullItemKey]);
+      delete mixedTimersRef.current[fullItemKey];
+    }
+
+    if (options?.immediate) {
+      flushMixedItemSync(fullItemKey);
+      return;
+    }
+    if (!options?.skipDebounce) {
+      mixedTimersRef.current[fullItemKey] = window.setTimeout(() => {
+        flushMixedItemSync(fullItemKey);
+      }, 500);
+    }
+  };
+
+  const handleAddMixedRow = (machineId: number, slotIndex: number) => {
+    const slotKey = getSlotScopeKey(machineId, slotIndex);
+    mixedSeqRef.current += 1;
+    const newId = `new:${mixedSeqRef.current}`;
+    setMixedNewRowsBySlot((prev) => ({
+      ...prev,
+      [slotKey]: [...(prev[slotKey] ?? []), newId],
+    }));
+  };
+
+  const handleChangeMixedProductName = (fullItemKey: string, nextName: string) => {
+    const matchedPrice = lookupProductUnitPrice(nextName, state);
+    scheduleMixedItemSync(
+      fullItemKey,
+      {
+        productName: nextName,
+        ...(matchedPrice !== null ? { unitPrice: String(matchedPrice) } : {}),
+      },
+      { skipDebounce: true }
+    );
+  };
+
+  const handleRemoveMixedItem = (
+    machineId: number,
+    slotIndex: number,
+    item: MixedSlotResolvedItem
+  ) => {
+    const fullItemKey = item.itemKey;
+    if (mixedTimersRef.current[fullItemKey] !== undefined) {
+      window.clearTimeout(mixedTimersRef.current[fullItemKey]);
+      delete mixedTimersRef.current[fullItemKey];
+    }
+    delete mixedDraftsRef.current[fullItemKey];
+    setMixedDrafts((prev) => {
+      if (!(fullItemKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[fullItemKey];
+      return next;
+    });
+    setMixedErrors((prev) => {
+      if (!(fullItemKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[fullItemKey];
+      return next;
+    });
+
+    if (!item.isPersisted) {
+      const slotKey = getSlotScopeKey(machineId, slotIndex);
+      const rawItemId = fullItemKey.slice(slotKey.length + 2);
+      setMixedNewRowsBySlot((prev) => {
+        const list = prev[slotKey];
+        if (!list) return prev;
+        const filtered = list.filter((id) => id !== rawItemId);
+        const next = { ...prev };
+        if (filtered.length > 0) next[slotKey] = filtered;
+        else delete next[slotKey];
+        return next;
+      });
+      return;
+    }
+
+    if (item.cleanName) {
+      latestContextRef.current.onRemoveMixedProduct(
+        dateStr,
+        machineId,
+        slotIndex,
+        item.cleanName
+      );
+    }
+  };
+
   const flushAllPendingSlotSyncs = () => {
     const ctx = latestContextRef.current;
     const prefix = `${ctx.storeScopeKey}::${ctx.dateStr}::`;
@@ -848,6 +1241,12 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       if (Number.isFinite(mId) && Number.isFinite(sIdx)) {
         flushSlotSync(mId, sIdx);
       }
+    }
+    const pendingMixedKeys = Object.keys(mixedDraftsRef.current).filter((k) =>
+      k.startsWith(prefix)
+    );
+    for (const mk of pendingMixedKeys) {
+      flushMixedItemSync(mk);
     }
   };
 
@@ -1384,17 +1783,257 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     storeScopeKey,
   ]);
 
+  const resolveMixedItemsForSlot = (
+    machineId: number,
+    slotIndex: number,
+    primaryProductName: string
+  ): MixedSlotResolvedItem[] => {
+    const slotKey = getSlotScopeKey(machineId, slotIndex);
+    const persistedList = getSlotMixedProductsForDate(
+      machineId,
+      slotIndex,
+      activeBranch.dailyRecords,
+      dateStr,
+      primaryProductName,
+      branchSlotStockMap
+    );
+    const persistedKeys = new Set(
+      persistedList.map((p) => normalizeProductName(p.productName).toLowerCase())
+    );
+    const newRowIds = mixedNewRowsBySlot[slotKey] ?? [];
+
+    const entries: Array<{
+      itemKey: string;
+      isPersisted: boolean;
+      persistedName: string;
+      persistedUnitPrice: number;
+    }> = [
+      ...persistedList.map((p) => ({
+        itemKey: `${slotKey}::p:${p.productName}`,
+        isPersisted: true,
+        persistedName: p.productName,
+        persistedUnitPrice: p.unitPrice,
+      })),
+      ...newRowIds
+        .filter((rawId) => {
+          const dk = `${slotKey}::${rawId}`;
+          const dn = normalizeProductName(mixedDrafts[dk]?.productName || '').toLowerCase();
+          return !dn || !persistedKeys.has(dn);
+        })
+        .map((rawId) => ({
+          itemKey: `${slotKey}::${rawId}`,
+          isPersisted: false,
+          persistedName: '',
+          persistedUnitPrice: 0,
+        })),
+    ];
+
+    return entries.map((entry, idx) => {
+      const draft = mixedDrafts[entry.itemKey] ?? {};
+      const productNameVal =
+        draft.productName !== undefined ? draft.productName : entry.persistedName;
+      const cleanName = normalizeProductName(productNameVal);
+      const nameKey = cleanName.toLowerCase();
+
+      const saved = nameKey
+        ? mixedDayLogsBySlotProduct.get(`${machineId}::${slotIndex}::${nameKey}`) ?? {
+            initialQty: 0,
+            supplyQty: 0,
+            supplyMorning: 0,
+            supplyAfternoon: 0,
+            supplyExtra: 0,
+            supplyUnlabeled: 0,
+            dispenseQty: 0,
+            auditNet: 0,
+          }
+        : {
+            initialQty: 0,
+            supplyQty: 0,
+            supplyMorning: 0,
+            supplyAfternoon: 0,
+            supplyExtra: 0,
+            supplyUnlabeled: 0,
+            dispenseQty: 0,
+            auditNet: 0,
+          };
+
+      const slotStock = cleanName
+        ? getSlotStockFromLogs(branchSlotStockMap, machineId, slotIndex, cleanName)
+        : 0;
+      const autoPrice = cleanName ? lookupProductUnitPrice(cleanName, state) : null;
+      const unitPriceStr =
+        draft.unitPrice !== undefined
+          ? draft.unitPrice
+          : autoPrice !== null
+            ? String(autoPrice)
+            : entry.persistedUnitPrice > 0
+              ? String(entry.persistedUnitPrice)
+              : '';
+      const unitPriceNum =
+        draft.unitPrice !== undefined && draft.unitPrice !== ''
+          ? Math.max(0, Math.round(Number(draft.unitPrice) || 0))
+          : autoPrice !== null
+            ? autoPrice
+            : entry.persistedUnitPrice || 0;
+
+      const defaultMorningNum = saved.supplyMorning + saved.supplyUnlabeled;
+      const replenishMorningStr =
+        draft.replenishMorning !== undefined
+          ? draft.replenishMorning
+          : defaultMorningNum > 0
+            ? String(defaultMorningNum)
+            : '';
+      const replenishAfternoonStr =
+        draft.replenishAfternoon !== undefined
+          ? draft.replenishAfternoon
+          : saved.supplyAfternoon > 0
+            ? String(saved.supplyAfternoon)
+            : '';
+      const replenishExtraStr =
+        draft.replenishExtra !== undefined
+          ? draft.replenishExtra
+          : saved.supplyExtra > 0
+            ? String(saved.supplyExtra)
+            : '';
+
+      const repMorningNum = Math.max(0, Math.round(Number(replenishMorningStr) || 0));
+      const repAfternoonNum = Math.max(0, Math.round(Number(replenishAfternoonStr) || 0));
+      const repExtraNum = Math.max(0, Math.round(Number(replenishExtraStr) || 0));
+      const hasBreakdownDraft =
+        draft.replenishMorning !== undefined ||
+        draft.replenishAfternoon !== undefined ||
+        draft.replenishExtra !== undefined;
+
+      const repNum = hasBreakdownDraft
+        ? repMorningNum + repAfternoonNum + repExtraNum
+        : saved.supplyQty;
+      const dispenseStr =
+        draft.dispenseQty !== undefined
+          ? draft.dispenseQty
+          : saved.dispenseQty > 0
+            ? String(saved.dispenseQty)
+            : '';
+      const initialStr =
+        draft.initialQty !== undefined
+          ? draft.initialQty
+          : saved.initialQty > 0
+            ? String(saved.initialQty)
+            : '';
+      const dispNum = Math.max(0, Math.round(Number(dispenseStr) || 0));
+      const initNum = Math.max(0, Math.round(Number(initialStr) || 0));
+
+      const defaultStartingStock = Math.max(
+        0,
+        slotStock - saved.auditNet - saved.supplyQty + saved.dispenseQty
+      );
+      const defaultCountedStock = Math.max(
+        0,
+        defaultStartingStock + saved.auditNet - saved.dispenseQty
+      );
+      const hasSavedAudit = saved.dispenseQty > 0 || saved.auditNet !== 0;
+      const morningAuditStr =
+        draft.currentQty !== undefined
+          ? draft.currentQty
+          : hasSavedAudit
+            ? String(defaultCountedStock)
+            : '';
+      const isMorningAuditEntered = morningAuditStr.trim() !== '';
+      const morningAuditNum = isMorningAuditEntered
+        ? Math.max(0, Math.round(Number(morningAuditStr) || 0))
+        : null;
+
+      const deltaInit = initNum - saved.initialQty;
+      const deltaRep = repNum - saved.supplyQty;
+      const expectedRemaining =
+        morningAuditNum !== null && morningAuditNum > defaultStartingStock
+          ? morningAuditNum + deltaInit + repNum
+          : defaultStartingStock + deltaInit - dispNum + repNum;
+
+      const matchedInv = cleanName
+        ? inventoryProducts.find((p) => p.productName.toLowerCase() === nameKey)
+        : undefined;
+      const extraCurrentNeeded =
+        morningAuditNum !== null ? Math.max(0, morningAuditNum - defaultStartingStock) : 0;
+      const effectiveWarehouseNeed = deltaInit + deltaRep + extraCurrentNeeded;
+      const warehouseInsufficient =
+        Boolean(cleanName) &&
+        matchedInv !== undefined &&
+        effectiveWarehouseNeed > 0 &&
+        effectiveWarehouseNeed > matchedInv.warehouseQty;
+      const projectedWarehouseQty =
+        matchedInv !== undefined
+          ? matchedInv.warehouseQty - Math.max(0, effectiveWarehouseNeed)
+          : 0;
+      const stockAfterSupply =
+        Math.max(defaultStartingStock, morningAuditNum ?? defaultStartingStock) +
+        deltaInit +
+        repNum;
+      const dispenseExceeded = dispNum > stockAfterSupply;
+
+      return {
+        itemKey: entry.itemKey,
+        isPersisted: entry.isPersisted,
+        labelIndex: idx + 2,
+        productNameVal,
+        cleanName,
+        autoPrice,
+        unitPriceStr,
+        unitPriceNum,
+        defaultStartingStock,
+        morningAuditStr,
+        isMorningAuditEntered,
+        morningAuditNum,
+        replenishMorningStr,
+        replenishAfternoonStr,
+        replenishExtraStr,
+        dispenseStr,
+        initialStr,
+        repNum,
+        dispNum,
+        initNum,
+        slotStock,
+        expectedRemaining,
+        matchedInv,
+        warehouseInsufficient,
+        projectedWarehouseQty,
+        dispenseExceeded,
+        replenishAmount: repNum * unitPriceNum,
+        dispenseAmount: dispNum * unitPriceNum,
+        initialAmount: initNum * unitPriceNum,
+        savedInitialQty: saved.initialQty,
+        isPendingSync: Object.keys(draft).length > 0,
+        errorMsg: mixedErrors[entry.itemKey],
+      };
+    });
+  };
+
   const quadTotals = useMemo(() => {
     return quadSlotsComputed.reduce(
-      (acc, item) => ({
-        repQty: acc.repQty + item.repNum,
-        repAmt: acc.repAmt + item.replenishAmount,
-        dispQty: acc.dispQty + item.dispNum,
-        dispAmt: acc.dispAmt + item.dispenseAmount,
-        initQty: acc.initQty + item.initNum,
-        initAmt: acc.initAmt + item.initialAmount,
-        initCount: acc.initCount + (item.initNum > 0 ? 1 : 0),
-      }),
+      (acc, item) => {
+        const mixedList = selectedMachine
+          ? resolveMixedItemsForSlot(
+              selectedMachine.id,
+              item.slot.slotIndex,
+              item.productNameVal.trim() || item.dateProductName.trim()
+            )
+          : [];
+        const mixedRepQty = mixedList.reduce((s, m) => s + m.repNum, 0);
+        const mixedRepAmt = mixedList.reduce((s, m) => s + m.replenishAmount, 0);
+        const mixedDispQty = mixedList.reduce((s, m) => s + m.dispNum, 0);
+        const mixedDispAmt = mixedList.reduce((s, m) => s + m.dispenseAmount, 0);
+        const mixedInitQty = mixedList.reduce((s, m) => s + m.initNum, 0);
+        const mixedInitAmt = mixedList.reduce((s, m) => s + m.initialAmount, 0);
+        return {
+          repQty: acc.repQty + item.repNum + mixedRepQty,
+          repAmt: acc.repAmt + item.replenishAmount + mixedRepAmt,
+          dispQty: acc.dispQty + item.dispNum + mixedDispQty,
+          dispAmt: acc.dispAmt + item.dispenseAmount + mixedDispAmt,
+          initQty: acc.initQty + item.initNum + mixedInitQty,
+          initAmt: acc.initAmt + item.initialAmount + mixedInitAmt,
+          initCount:
+            acc.initCount + (item.initNum > 0 || mixedInitQty > 0 ? 1 : 0),
+        };
+      },
       {
         repQty: 0,
         repAmt: 0,
@@ -1405,7 +2044,21 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
         initCount: 0,
       }
     );
-  }, [quadSlotsComputed]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    quadSlotsComputed,
+    selectedMachine,
+    mixedDrafts,
+    mixedNewRowsBySlot,
+    mixedErrors,
+    mixedDayLogsBySlotProduct,
+    branchSlotStockMap,
+    activeBranch.dailyRecords,
+    inventoryProducts,
+    state,
+    dateStr,
+    storeScopeKey,
+  ]);
 
   const lockerSlotsMeta = useMemo<LockerMinimapSlotItem[]>(() => {
     if (!isLockerMachine || !selectedMachine) return [];
@@ -2874,25 +3527,40 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                         errorMsg,
                       } = item;
                       const parKey = getParDraftKey(selectedMachine.id, slot.slotIndex);
+                      const displaySlotName =
+                        productNameVal.trim() || dateProductName.trim();
+                      const mixedItems = resolveMixedItemsForSlot(
+                        selectedMachine.id,
+                        slot.slotIndex,
+                        displaySlotName
+                      );
+                      const mixedRemainingSum = mixedItems.reduce(
+                        (s, m) => s + m.expectedRemaining,
+                        0
+                      );
+                      const totalSlotRemaining = expectedRemaining + mixedRemainingSum;
+                      const activeProductCount =
+                        (displaySlotName ? 1 : 0) +
+                        mixedItems.filter((m) => m.cleanName !== '').length;
+                      const isMixedSlot = mixedItems.length > 0;
                       const isEmptyQuadSlot =
                         !dateProductName.trim() &&
                         !productNameVal.trim() &&
                         defaultStartingStock <= 0 &&
                         slotStock <= 0 &&
                         initNum <= 0 &&
-                        repNum <= 0;
+                        repNum <= 0 &&
+                        !isMixedSlot;
                       const quadNeedsReplenish =
                         !isEmptyQuadSlot &&
                         item.effectivePar > 0 &&
-                        expectedRemaining < item.effectivePar * 0.5;
+                        totalSlotRemaining < item.effectivePar * 0.5;
                       const quadSettledToday =
                         item.saved.initialQty > 0 ||
                         item.saved.supplyQty > 0 ||
                         item.saved.dispenseQty > 0 ||
                         item.saved.auditNet !== 0 ||
                         Boolean(sameCountCheckedMap[item.scopeKey]);
-                      const displaySlotName =
-                        productNameVal.trim() || dateProductName.trim();
 
                       return (
                         <div
@@ -2920,6 +3588,11 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                 >
                                   {slot.slotIndex}번 칸
                                 </span>
+                                {isMixedSlot && (
+                                  <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-violet-100 text-violet-800 border border-violet-300 whitespace-nowrap">
+                                    {Math.max(2, activeProductCount)}종 혼합
+                                  </span>
+                                )}
                                 {quadNeedsReplenish && (
                                   <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-amber-100 text-amber-800 border border-amber-300 whitespace-nowrap">
                                     보충필요
@@ -2950,14 +3623,14 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                   className={`text-lg font-extrabold ${
                                     isEmptyQuadSlot
                                       ? 'text-slate-400'
-                                      : expectedRemaining < 0
+                                      : totalSlotRemaining < 0
                                         ? 'text-rose-600'
                                         : quadNeedsReplenish
                                           ? 'text-amber-700'
                                           : 'text-emerald-700'
                                   }`}
                                 >
-                                  {formatNumber(expectedRemaining)}
+                                  {formatNumber(totalSlotRemaining)}
                                 </strong>
                                 <span className="text-[11px] font-semibold text-slate-500 ml-0.5">
                                   {item.effectivePar > 0
@@ -2965,27 +3638,39 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                                     : '개'}
                                 </span>
                               </div>
-                              {!isSettlementTab && (
+                              <div className="mt-1 flex items-center gap-1 flex-wrap justify-end">
                                 <button
                                   type="button"
-                                  disabled={
-                                    !dateProductName.trim() &&
-                                    !productNameVal.trim() &&
-                                    slotStock <= 0
-                                  }
                                   onClick={() =>
-                                    openRecallModal(
-                                      selectedMachine.id,
-                                      formatMachineLabel(selectedMachine),
-                                      slot
-                                    )
+                                    handleAddMixedRow(selectedMachine.id, slot.slotIndex)
                                   }
-                                  className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-semibold text-violet-800 bg-violet-50 hover:bg-violet-100 border border-violet-200 rounded transition-colors cursor-pointer whitespace-nowrap"
                                 >
-                                  <PackagePlus className="w-3 h-3" />
-                                  <span>새제품 공급</span>
+                                  <Plus className="w-3 h-3" />
+                                  <span>제품 혼합</span>
                                 </button>
-                              )}
+                                {!isSettlementTab && (
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      !dateProductName.trim() &&
+                                      !productNameVal.trim() &&
+                                      slotStock <= 0
+                                    }
+                                    onClick={() =>
+                                      openRecallModal(
+                                        selectedMachine.id,
+                                        formatMachineLabel(selectedMachine),
+                                        slot
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                                  >
+                                    <PackagePlus className="w-3 h-3" />
+                                    <span>새제품 공급</span>
+                                  </button>
+                                )}
+                              </div>
                             </div>
                           </div>
 
@@ -3465,6 +4150,25 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                               창고 재고 부족 ({formatNumber(projectedWarehouseQty)}개) · 사입/재고관리에서 보정 필요
                             </p>
                           )}
+                          <MixedSlotItemsSection
+                            machineId={selectedMachine.id}
+                            slotIndex={slot.slotIndex}
+                            variant="compact"
+                            isSettlementTab={isSettlementTab}
+                            isFieldMode={isFieldMode}
+                            items={mixedItems}
+                            knownProducts={knownProducts}
+                            onChangeDraft={scheduleMixedItemSync}
+                            onChangeProductName={handleChangeMixedProductName}
+                            onFlush={flushMixedItemSync}
+                            onRemove={(mixedItem) =>
+                              handleRemoveMixedItem(
+                                selectedMachine.id,
+                                slot.slotIndex,
+                                mixedItem
+                              )
+                            }
+                          />
                         </div>
                       );
                     })}
@@ -4378,25 +5082,43 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                   } = singleComputed;
                   const parKey = getParDraftKey(selectedMachine.id, selectedSlot.slotIndex);
 
+                  const singleDisplayName =
+                    productNameVal.trim() || dateProductName.trim();
+                  const canMixSingleSlot = selectedMachine.type === 'single';
+                  const singleMixedItems = canMixSingleSlot
+                    ? resolveMixedItemsForSlot(
+                        selectedMachine.id,
+                        selectedSlot.slotIndex,
+                        singleDisplayName
+                      )
+                    : [];
+                  const singleMixedRemainingSum = singleMixedItems.reduce(
+                    (s, m) => s + m.expectedRemaining,
+                    0
+                  );
+                  const singleTotalRemaining = expectedRemaining + singleMixedRemainingSum;
+                  const singleActiveProductCount =
+                    (singleDisplayName ? 1 : 0) +
+                    singleMixedItems.filter((m) => m.cleanName !== '').length;
+                  const isMixedSingleSlot = singleMixedItems.length > 0;
                   const isEmptySingleSlot =
                     !dateProductName.trim() &&
                     !productNameVal.trim() &&
                     defaultStartingStock <= 0 &&
                     slotStock <= 0 &&
                     initNum <= 0 &&
-                    repNum <= 0;
+                    repNum <= 0 &&
+                    !isMixedSingleSlot;
                   const singleNeedsReplenish =
                     !isEmptySingleSlot &&
                     effectivePar > 0 &&
-                    expectedRemaining < effectivePar * 0.5;
+                    singleTotalRemaining < effectivePar * 0.5;
                   const singleSettledToday =
                     singleComputed.saved.initialQty > 0 ||
                     singleComputed.saved.supplyQty > 0 ||
                     singleComputed.saved.dispenseQty > 0 ||
                     singleComputed.saved.auditNet !== 0 ||
                     Boolean(sameCountCheckedMap[singleComputed.scopeKey]);
-                  const singleDisplayName =
-                    productNameVal.trim() || dateProductName.trim();
 
                   return (
                     <div
@@ -4427,6 +5149,11 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                             >
                               {selectedSlot.slotIndex}번 칸
                             </span>
+                            {isMixedSingleSlot && (
+                              <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-violet-100 text-violet-800 border border-violet-300 whitespace-nowrap">
+                                {Math.max(2, singleActiveProductCount)}종 혼합
+                              </span>
+                            )}
                             {singleNeedsReplenish && (
                               <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-amber-100 text-amber-800 border border-amber-300 whitespace-nowrap">
                                 보충필요
@@ -4450,25 +5177,42 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                             {singleDisplayName || '비어 있음'}
                           </p>
                         </div>
-                        <div className="text-right shrink-0 font-mono-num leading-none">
-                          <strong
-                            className={`text-2xl font-extrabold ${
-                              isEmptySingleSlot
-                                ? 'text-slate-400'
-                                : expectedRemaining < 0
-                                  ? 'text-rose-600'
-                                  : singleNeedsReplenish
-                                    ? 'text-amber-700'
-                                    : 'text-emerald-700'
-                            }`}
-                          >
-                            {formatNumber(expectedRemaining)}
-                          </strong>
-                          <span className="text-xs font-semibold text-slate-500 ml-1">
-                            {effectivePar > 0
-                              ? `/ ${formatNumber(effectivePar)}개`
-                              : '개'}
-                          </span>
+                        <div className="flex flex-col items-end shrink-0">
+                          <div className="text-right font-mono-num leading-none">
+                            <strong
+                              className={`text-2xl font-extrabold ${
+                                isEmptySingleSlot
+                                  ? 'text-slate-400'
+                                  : singleTotalRemaining < 0
+                                    ? 'text-rose-600'
+                                    : singleNeedsReplenish
+                                      ? 'text-amber-700'
+                                      : 'text-emerald-700'
+                              }`}
+                            >
+                              {formatNumber(singleTotalRemaining)}
+                            </strong>
+                            <span className="text-xs font-semibold text-slate-500 ml-1">
+                              {effectivePar > 0
+                                ? `/ ${formatNumber(effectivePar)}개`
+                                : '개'}
+                            </span>
+                          </div>
+                          {canMixSingleSlot && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleAddMixedRow(
+                                  selectedMachine.id,
+                                  selectedSlot.slotIndex
+                                )
+                              }
+                              className="mt-1.5 inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold text-violet-800 bg-violet-50 hover:bg-violet-100 border border-violet-200 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              <span>제품 혼합</span>
+                            </button>
+                          )}
                         </div>
                       </div>
 
@@ -4969,6 +5713,27 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                             </p>
                           )}
                         </>
+                      )}
+                      {canMixSingleSlot && (
+                        <MixedSlotItemsSection
+                          machineId={selectedMachine.id}
+                          slotIndex={selectedSlot.slotIndex}
+                          variant="full"
+                          isSettlementTab={isSettlementTab}
+                          isFieldMode={isFieldMode}
+                          items={singleMixedItems}
+                          knownProducts={knownProducts}
+                          onChangeDraft={scheduleMixedItemSync}
+                          onChangeProductName={handleChangeMixedProductName}
+                          onFlush={flushMixedItemSync}
+                          onRemove={(mixedItem) =>
+                            handleRemoveMixedItem(
+                              selectedMachine.id,
+                              selectedSlot.slotIndex,
+                              mixedItem
+                            )
+                          }
+                        />
                       )}
                     </div>
                   );

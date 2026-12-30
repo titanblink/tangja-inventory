@@ -74,10 +74,20 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   onRecalculateInventoryFromLogs,
 }) => {
   const [inputMode, setInputMode] = useState<'manual' | 'scan'>(initialInputMode);
+  const [activeSectionTab, setActiveSectionTab] = useState<'stock' | 'history' | 'suppliers'>(
+    focusedDate ? 'history' : 'stock'
+  );
+  const [entryModalOpen, setEntryModalOpen] = useState<boolean>(false);
 
   useEffect(() => {
     setInputMode(initialInputMode);
   }, [initialInputMode]);
+
+  useEffect(() => {
+    if (focusedDate) {
+      setActiveSectionTab('history');
+    }
+  }, [focusedDate]);
 
   // Manual form state
   const [date, setDate] = useState<string>(focusedDate || getTodayStr());
@@ -254,6 +264,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setMemo('');
     setIsLockerPool(false);
     setIsOpeningStock(false);
+    setEntryModalOpen(false);
   };
 
   const handlePrefillShortagePurchase = (product: {
@@ -273,9 +284,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setIsLockerPool(Boolean(product.isLockerPool));
     setIsOpeningStock(false);
     setMemo('마이너스 재고 사입 보충');
-    window.setTimeout(() => {
-      purchaseFormSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }, 30);
+    setEntryModalOpen(true);
   };
 
   const handleOpenAdjustModal = (product: {
@@ -737,6 +746,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setScannedPriceDrafts({});
     setScannedTotalDrafts({});
     setScanError('');
+    setEntryModalOpen(false);
   };
 
   const filteredScannedRows = useMemo(() => {
@@ -1104,58 +1114,82 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   );
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4 sm:space-y-5">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-        <div>
-          <p className="text-xs font-medium text-slate-500">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-[11px] sm:text-xs font-medium text-slate-500 truncate">
             [공용 창고 · 현재 매장: {state.storeName}] 보관 재고(전 매장 공용) · 기계 투입 재고 · 사입 등록(부가세 포함)
           </p>
-          <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">
+          <h1 className="mt-0.5 text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
             사입 · 재고관리
           </h1>
         </div>
 
-        {focusedDate && (
-          <div className="inline-flex items-center gap-2 px-3 py-1.5 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-800">
-            <span className="font-mono-num font-semibold">{focusedDate}</span>
-            <span>사입 내역 필터 적용 중</span>
-            <button
-              type="button"
-              onClick={onClearFocusedDate}
-              className="ml-1 text-blue-600 hover:text-blue-900 font-semibold underline cursor-pointer"
-            >
-              전체 보기
-            </button>
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {focusedDate && (
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-800">
+              <span className="font-mono-num font-semibold">{focusedDate}</span>
+              <span className="hidden sm:inline">필터 적용 중</span>
+              <button
+                type="button"
+                onClick={onClearFocusedDate}
+                className="ml-0.5 text-blue-600 hover:text-blue-900 font-semibold underline cursor-pointer whitespace-nowrap"
+              >
+                해제
+              </button>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setInputMode('manual');
+              setEntryModalOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap shadow-xs"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>사입 직접 등록</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setInputMode('scan');
+              setEntryModalOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Camera className="w-3.5 h-3.5" />
+            <span>명세서 스캔</span>
+          </button>
+        </div>
       </div>
 
-      {/* 4-Column Dual Stock Valuation Summary */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs font-medium text-slate-500">
-            공용 창고 보관 재고 (총 사입 - 전 매장 순투입)
+      {/* 4-Column (PC) / Compact 2x2 (Mobile & Tablet) Dual Stock Valuation Summary */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4">
+        <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-5 min-w-0">
+          <p className="text-[11px] sm:text-xs font-medium text-slate-500 truncate">
+            공용 창고 보관 재고
           </p>
-          <p className="mt-2 text-2xl font-bold text-slate-900 font-mono-num">
+          <p className="mt-1 sm:mt-2 text-lg sm:text-2xl font-bold text-slate-900 font-mono-num truncate">
             {formatKRW(totals.warehouseAmount)}
           </p>
-          <p className="mt-1 text-xs text-slate-500 font-mono-num">
-            보관 수량 {formatNumber(totals.warehouseQty)}개 · 전 매장 공용
+          <p className="mt-0.5 sm:mt-1 text-[11px] sm:text-xs text-slate-500 font-mono-num truncate">
+            보관 {formatNumber(totals.warehouseQty)}개 · 공용
           </p>
         </div>
 
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs font-medium text-slate-500">
-            전 매장 기계내재고 ({stores.length}개 매장 합계)
+        <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-5 min-w-0">
+          <p className="text-[11px] sm:text-xs font-medium text-slate-500 truncate">
+            전 매장 기계내재고 ({stores.length}곳)
           </p>
-          <p className="mt-2 text-2xl font-bold text-blue-700 font-mono-num">
+          <p className="mt-1 sm:mt-2 text-lg sm:text-2xl font-bold text-blue-700 font-mono-num truncate">
             {formatKRW(totals.machineAmount)}
           </p>
-          <p className="mt-1 text-xs text-slate-500 font-mono-num">
-            투입 잔여 {formatNumber(totals.machineQty)}개
+          <p className="mt-0.5 sm:mt-1 text-[11px] sm:text-xs text-slate-500 font-mono-num truncate">
+            잔여 {formatNumber(totals.machineQty)}개
             {stores.length > 1 && (
-              <span className="block text-[11px] text-slate-400 mt-0.5 truncate">
+              <span className="hidden sm:block text-[11px] text-slate-400 mt-0.5 truncate">
                 {stores
                   .map(
                     (st) =>
@@ -1167,41 +1201,91 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           </p>
         </div>
 
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs font-medium text-slate-500">
-            총 합계 재고 (보관 + 전 매장 기계내재고)
+        <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-5 min-w-0">
+          <p className="text-[11px] sm:text-xs font-medium text-slate-500 truncate">
+            총 합계 재고
           </p>
-          <p className="mt-2 text-2xl font-bold text-emerald-700 font-mono-num">
+          <p className="mt-1 sm:mt-2 text-lg sm:text-2xl font-bold text-emerald-700 font-mono-num truncate">
             {formatKRW(totals.combinedAmount)}
           </p>
-          <p className="mt-1 text-xs text-slate-500 font-mono-num">
-            합계 {formatNumber(totals.combinedQty)}개 · 누적 배출 {formatNumber(totals.totalDispensedQty)}개
+          <p className="mt-0.5 sm:mt-1 text-[11px] sm:text-xs text-slate-500 font-mono-num truncate">
+            합계 {formatNumber(totals.combinedQty)}개 · 배출 {formatNumber(totals.totalDispensedQty)}개
           </p>
         </div>
 
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs font-medium text-slate-500">
-            {focusedDate
-              ? `${focusedDate} 실지출 사입액 (VAT포함)`
-              : '누적 총 사입액 (VAT포함 실지출)'}
+        <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-5 min-w-0">
+          <p className="text-[11px] sm:text-xs font-medium text-slate-500 truncate">
+            {focusedDate ? `${focusedDate} 실지출 사입액` : '누적 총 사입액 (VAT포함)'}
           </p>
-          <p className="mt-2 text-2xl font-bold text-rose-700 font-mono-num">
+          <p className="mt-1 sm:mt-2 text-lg sm:text-2xl font-bold text-rose-700 font-mono-num truncate">
             {formatKRW(focusedDate ? focusedPurchaseTotal : actualTotalPurchasedAmount)}
           </p>
-          <p className="mt-1 text-xs text-slate-500 font-mono-num">
+          <p className="mt-0.5 sm:mt-1 text-[11px] sm:text-xs text-slate-500 font-mono-num truncate">
             {focusedDate
-              ? `${purchaseHistory.length}건 사입 (기초 재고 지출 제외)`
-              : `누적 사입 ${formatNumber(totals.totalPurchasedQty)}개 (기초 재고 지출 제외)`}
+              ? `${purchaseHistory.length}건 (기초 제외)`
+              : `사입 ${formatNumber(totals.totalPurchasedQty)}개 (기초 제외)`}
           </p>
         </div>
       </div>
 
-      {/* Purchase Entry Section (Manual vs Invoice Scan) */}
+      {/* Segmented Sub-Tab Navigation */}
+      <div
+        className="grid grid-cols-3 gap-1 p-1 bg-slate-200/70 rounded-xl"
+        role="tablist"
+        aria-label="사입 및 재고관리 섹션 선택"
+      >
+        {(
+          [
+            {
+              id: 'stock' as const,
+              label: `보관·투입 재고 (${filteredProducts.length}종)`,
+              shortLabel: `재고 (${filteredProducts.length})`,
+            },
+            {
+              id: 'history' as const,
+              label: `사입 내역서 (${purchaseHistory.length}건)`,
+              shortLabel: `내역서 (${purchaseHistory.length})`,
+            },
+            {
+              id: 'suppliers' as const,
+              label: `거래처별 합계 (${supplierSummaries.rows.length}곳)`,
+              shortLabel: `거래처 (${supplierSummaries.rows.length})`,
+            },
+          ]
+        ).map((tab) => {
+          const isActive = activeSectionTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              onClick={() => setActiveSectionTab(tab.id)}
+              className={`py-2.5 px-2 sm:px-4 text-xs sm:text-sm font-semibold rounded-lg transition-all cursor-pointer whitespace-nowrap truncate ${
+                isActive
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <span className="hidden sm:inline">{tab.label}</span>
+              <span className="sm:hidden">{tab.shortLabel}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Purchase Entry Modal (Manual vs Invoice Scan) */}
+      {entryModalOpen && (
+      <div
+        className="fixed inset-0 z-50 bg-slate-900/55 flex items-end sm:items-center justify-center p-0 sm:p-4"
+        onClick={() => setEntryModalOpen(false)}
+      >
       <section
         ref={purchaseFormSectionRef}
-        className="bg-white border border-slate-200 rounded-xl overflow-hidden scroll-mt-20"
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white border border-slate-200 rounded-t-2xl sm:rounded-2xl shadow-xl w-full max-w-5xl max-h-[92vh] overflow-y-auto"
       >
-        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
+        <div className="sticky top-0 z-20 bg-white px-4 sm:px-5 py-3.5 sm:py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-semibold text-slate-900">사입 제품 등록</h2>
             <p className="text-xs text-slate-500 mt-0.5">
@@ -1209,6 +1293,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             </p>
           </div>
 
+          <div className="flex items-center gap-2 ml-auto">
           <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
             <button
               type="button"
@@ -1231,8 +1316,17 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               }`}
             >
               <Camera className="w-3.5 h-3.5" />
-              <span>명세서 촬영 · 분석 입력</span>
+              <span>명세서 스캔</span>
             </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => setEntryModalOpen(false)}
+            aria-label="사입 등록 모달 닫기"
+            className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
           </div>
         </div>
 
@@ -1913,14 +2007,18 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           </div>
         )}
       </section>
+      </div>
+      )}
 
       {/* Product Dual Stock Table (Warehouse vs Per-Store Machine Stock vs Combined) */}
+      {activeSectionTab === 'stock' && (
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 className="text-base font-semibold text-slate-900">
-              제품별 보관 재고 · 기계 투입 재고 현황 ({filteredProducts.length}종)
-            </h2>
+        <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-slate-200 flex flex-col gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div>
+              <h2 className="text-sm sm:text-base font-semibold text-slate-900">
+                제품별 보관 재고 · 기계 투입 재고 현황 ({filteredProducts.length}종)
+              </h2>
             <p className="text-xs text-slate-500 mt-0.5">
               보관 재고(누적 사입 - 전 매장 순투입), 누적 배출, 각 매장별 기계내재고, 총 합계 재고(= 누적 사입 - 누적 배출)를 일치시켜 표시합니다.
             </p>
@@ -1990,48 +2088,187 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
               />
             </div>
+          </div>
+          </div>
 
-            <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
-              {(
-                [
-                  { id: 'all', label: '전체' },
-                  {
-                    id: 'low-warehouse',
-                    label: `창고 부족(${LOW_WAREHOUSE_STOCK_THRESHOLD}개 미만 · ${lowWarehouseCount})`,
-                  },
-                  {
-                    id: 'negative-warehouse',
-                    label: `마이너스 재고(${negativeWarehouseCount})`,
-                  },
-                  { id: 'in-machine', label: '기계 투입 중' },
-                  { id: 'locker-pool', label: '관물대 공용' },
-                ] as const
-              ).map((f) => {
-                const isNeg = f.id === 'negative-warehouse';
-                return (
-                  <button
-                    key={f.id}
-                    type="button"
-                    onClick={() => setStockFilter(f.id)}
-                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                      stockFilter === f.id
-                        ? isNeg
-                          ? 'bg-rose-600 text-white shadow-xs font-semibold'
-                          : 'bg-white text-slate-900 shadow-xs font-semibold'
-                        : isNeg && negativeWarehouseCount > 0
-                          ? 'text-rose-700 font-semibold hover:bg-rose-50'
-                          : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {f.label}
-                  </button>
-                );
-              })}
-            </div>
+          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto flex-nowrap max-w-full">
+            {(
+              [
+                { id: 'all', label: '전체' },
+                {
+                  id: 'low-warehouse',
+                  label: `창고 부족(${LOW_WAREHOUSE_STOCK_THRESHOLD}개 미만 · ${lowWarehouseCount})`,
+                },
+                {
+                  id: 'negative-warehouse',
+                  label: `마이너스 재고(${negativeWarehouseCount})`,
+                },
+                { id: 'in-machine', label: '기계 투입 중' },
+                { id: 'locker-pool', label: '관물대 공용' },
+              ] as const
+            ).map((f) => {
+              const isNeg = f.id === 'negative-warehouse';
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setStockFilter(f.id)}
+                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    stockFilter === f.id
+                      ? isNeg
+                        ? 'bg-rose-600 text-white shadow-xs font-semibold'
+                        : 'bg-white text-slate-900 shadow-xs font-semibold'
+                      : isNeg && negativeWarehouseCount > 0
+                        ? 'text-rose-700 font-semibold hover:bg-rose-50'
+                        : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              );
+            })}
           </div>
         </div>
 
-        <div className="overflow-x-auto">
+        {/* Mobile/Tablet Card List (< 768px) */}
+        <div className="md:hidden divide-y divide-slate-100">
+          {filteredProducts.length === 0 ? (
+            <div className="py-10 text-center text-xs text-slate-500">
+              조건에 해당하는 재고 품목이 없습니다.
+            </div>
+          ) : (
+            filteredProducts.map((p) => {
+              const isChecked = selectedProducts.has(p.productName);
+              const unitVatInc = Math.round(p.latestUnitPrice || 0);
+              const warehouseAlert = getWarehouseStockAlert(p.warehouseQty);
+              const allLocations = stores.flatMap((st) => {
+                const storeStock = p.machineQtyByStore[st.id];
+                if (!storeStock || storeStock.qty <= 0) return [];
+                return (storeStock.locations ?? []).map((loc) => ({
+                  key: `${st.id}-${loc.label}`,
+                  label: loc.label,
+                }));
+              });
+              const visibleLocs = allLocations.slice(0, 4);
+              const extraLocCount = Math.max(0, allLocations.length - visibleLocs.length);
+              return (
+                <div
+                  key={p.productName}
+                  className={`px-3.5 py-3 space-y-2 ${isChecked ? 'bg-blue-50/40' : ''}`}
+                >
+                  <div className="flex items-start justify-between gap-2.5">
+                    <div className="flex items-start gap-2 min-w-0 flex-1">
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        onChange={() => toggleSelectProduct(p.productName)}
+                        aria-label={`${p.productName} 선택`}
+                        className="mt-0.5 rounded border-slate-300 text-blue-600 cursor-pointer shrink-0"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-semibold text-slate-900 break-words leading-snug">
+                          {p.productName}
+                        </p>
+                        <div className="mt-1 flex flex-wrap items-center gap-1">
+                          {p.isLockerPool && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-pink-50 text-pink-700 border border-pink-200 whitespace-nowrap">
+                              관물대 공용
+                            </span>
+                          )}
+                          {visibleLocs.map((loc) => (
+                            <span
+                              key={loc.key}
+                              className="inline-flex items-center px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200/80 text-[10px] font-semibold leading-none whitespace-nowrap"
+                            >
+                              {loc.label}
+                            </span>
+                          ))}
+                          {extraLocCount > 0 && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200 text-[10px] font-medium leading-none whitespace-nowrap">
+                              외 {extraLocCount}곳
+                            </span>
+                          )}
+                          {warehouseAlert.label && (
+                            <span
+                              className={`text-[10px] font-semibold whitespace-nowrap ${
+                                warehouseAlert.status === 'empty' ||
+                                warehouseAlert.status === 'negative'
+                                  ? 'text-rose-700'
+                                  : 'text-amber-700'
+                              }`}
+                            >
+                              {warehouseAlert.label}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="text-right shrink-0 font-mono-num leading-tight">
+                      <div className="text-[11px] text-slate-500 font-sans">
+                        보관{' '}
+                        <strong
+                          className={`font-mono-num text-sm ${
+                            p.warehouseQty < 0 ? 'text-rose-600' : 'text-slate-900'
+                          }`}
+                        >
+                          {formatNumber(p.warehouseQty)}개
+                        </strong>
+                      </div>
+                      <div className="text-[11px] text-slate-500 font-sans mt-0.5">
+                        합계{' '}
+                        <strong
+                          className={`font-mono-num text-xs ${
+                            p.combinedQty < 0 ? 'text-rose-700' : 'text-emerald-700'
+                          }`}
+                        >
+                          {formatNumber(p.combinedQty)}개
+                        </strong>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="pl-6 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] text-slate-500 font-mono-num">
+                    <span>
+                      실단가 {formatKRW(unitVatInc)} · 사입 {formatNumber(p.totalPurchasedQty)} / 배출{' '}
+                      <span className="text-rose-600">{formatNumber(p.totalDispensedQty)}</span>
+                    </span>
+                    <span className="text-blue-700 font-sans">
+                      {stores
+                        .map(
+                          (st) =>
+                            `${st.name} ${formatNumber(p.machineQtyByStore[st.id]?.qty ?? 0)}`
+                        )
+                        .join(' · ')}
+                    </span>
+                  </div>
+
+                  {p.warehouseQty < 0 && (
+                    <div className="pl-6 flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handlePrefillShortagePurchase(p)}
+                        className="px-2 py-1 text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md cursor-pointer whitespace-nowrap"
+                      >
+                        + 사입 보충
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenAdjustModal(p)}
+                        className="px-2 py-1 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-md cursor-pointer whitespace-nowrap"
+                      >
+                        재고 보정
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Desktop Table (>= 768px) */}
+        <div className="hidden md:block overflow-x-auto">
           <table className="w-full text-xs">
             <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
               <tr>
@@ -2294,12 +2531,14 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           </table>
         </div>
       </section>
+      )}
 
       {/* Purchase History Table */}
+      {activeSectionTab === 'history' && (
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+        <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold text-slate-900">
+            <h2 className="text-sm sm:text-base font-semibold text-slate-900">
               사입 내역서 ({purchaseHistory.length}건 · 공용 창고 · 부가세 포함 실지출 기준)
             </h2>
           </div>
@@ -2323,7 +2562,73 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           </div>
         </div>
 
-        <div className="overflow-x-auto">
+        {/* Mobile/Tablet Card List (< 768px) */}
+        <div className="md:hidden divide-y divide-slate-100">
+          {purchaseHistory.length === 0 ? (
+            <div className="py-10 text-center text-xs text-slate-500">
+              해당 조건의 사입 내역이 없습니다.
+            </div>
+          ) : (
+            purchaseHistory.map((p) => {
+              const resolved = resolvePurchaseAmounts(p);
+              return (
+                <div key={p.id} className="px-3.5 py-3 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="font-mono-num shrink-0">{p.date}</span>
+                      <span>·</span>
+                      <span className="truncate">{p.supplier || '거래처 미지정'}</span>
+                      {p.isOpeningStock && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600 border border-slate-200 shrink-0">
+                          기초
+                        </span>
+                      )}
+                      {p.isLockerPool && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-pink-50 text-pink-700 border border-pink-200 shrink-0">
+                          공용
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <p className="text-sm font-semibold text-slate-900 break-words leading-snug">
+                    {p.productName}
+                  </p>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-mono-num text-slate-600">
+                      <span>
+                        {formatNumber(resolved.quantity)}개 × {formatKRW(resolved.unitPrice)} ={' '}
+                      </span>
+                      <strong className="text-sm font-bold text-rose-700">
+                        {formatKRW(resolved.totalAmount)}
+                      </strong>
+                    </div>
+                    <div className="inline-flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => openEditPurchaseDateModal(p)}
+                        aria-label="사입 날짜 수정"
+                        className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-md cursor-pointer"
+                      >
+                        <Pencil className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDeletePurchase(p.id)}
+                        aria-label="사입 내역 삭제"
+                        className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-md cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Desktop Table (>= 768px) */}
+        <div className="hidden md:block overflow-x-auto">
           <table className="w-full text-xs">
             <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
               <tr>
@@ -2432,12 +2737,14 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           </table>
         </div>
       </section>
+      )}
 
       {/* Supplier Monthly & Total Purchase Summary (가나다순) */}
+      {activeSectionTab === 'suppliers' && (
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+        <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold text-slate-900">
+            <h2 className="text-sm sm:text-base font-semibold text-slate-900">
               거래처별 총 사입금액 ({supplierSummaries.rows.length}곳 · 가나다순)
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
@@ -2459,7 +2766,170 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           </div>
         </div>
 
-        <div className="overflow-x-auto">
+        {/* Mobile/Tablet Card List (< 768px) */}
+        <div className="md:hidden divide-y divide-slate-100">
+          {supplierSummaries.rows.length === 0 ? (
+            <div className="py-10 text-center text-xs text-slate-500">
+              등록된 사입 내역이 없습니다.
+            </div>
+          ) : (
+            supplierSummaries.rows.map((row) => {
+              const isExpanded = expandedSuppliers.has(row.supplier);
+              const activeScope: 'month' | 'all' = supplierSummaryMonth
+                ? supplierDetailScope[row.supplier] ?? (row.monthCount > 0 ? 'month' : 'all')
+                : 'all';
+              const scopedItems =
+                activeScope === 'month' ? row.monthPurchases : row.allPurchases;
+              const dateGroups = isExpanded ? groupPurchasesByDate(scopedItems) : [];
+
+              return (
+                <div key={row.supplier}>
+                  <button
+                    type="button"
+                    aria-expanded={isExpanded}
+                    onClick={() => toggleSupplierExpand(row.supplier)}
+                    className={`w-full px-3.5 py-3 text-left transition-colors cursor-pointer ${
+                      isExpanded ? 'bg-blue-50/60' : 'hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 min-w-0">
+                        {isExpanded ? (
+                          <ChevronDown className="w-4 h-4 text-blue-600 shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                        )}
+                        <span
+                          className={`text-sm font-semibold truncate ${
+                            row.isUnspecified
+                              ? 'text-slate-500'
+                              : isExpanded
+                                ? 'text-blue-800'
+                                : 'text-slate-900'
+                          }`}
+                        >
+                          {row.supplier}
+                        </span>
+                      </span>
+                      <span className="text-[11px] text-slate-500 font-mono-num shrink-0">
+                        총 {formatNumber(row.totalCount)}건
+                      </span>
+                    </div>
+                    <div className="mt-1.5 pl-5.5 grid grid-cols-2 gap-2 text-xs font-mono-num">
+                      <div>
+                        <span className="block text-[10px] font-sans text-slate-500">
+                          월 사입 ({supplierSummaryMonth || '전체'})
+                        </span>
+                        <strong className="text-sm font-bold text-blue-700">
+                          {formatKRW(row.monthAmount)}
+                        </strong>
+                      </div>
+                      <div className="text-right">
+                        <span className="block text-[10px] font-sans text-slate-500">
+                          전체 누적
+                        </span>
+                        <strong className="text-sm font-bold text-rose-700">
+                          {formatKRW(row.totalAmount)}
+                        </strong>
+                      </div>
+                    </div>
+                  </button>
+
+                  {isExpanded && (
+                    <div className="px-3.5 pb-3.5 pt-1 bg-slate-50/70 space-y-2.5">
+                      {supplierSummaryMonth && (
+                        <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white p-0.5 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSupplierDetailScope((prev) => ({
+                                ...prev,
+                                [row.supplier]: 'month',
+                              }))
+                            }
+                            className={`px-2.5 py-1 rounded-md font-medium cursor-pointer ${
+                              activeScope === 'month'
+                                ? 'bg-blue-600 text-white'
+                                : 'text-slate-600'
+                            }`}
+                          >
+                            선택 월
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSupplierDetailScope((prev) => ({
+                                ...prev,
+                                [row.supplier]: 'all',
+                              }))
+                            }
+                            className={`px-2.5 py-1 rounded-md font-medium cursor-pointer ${
+                              activeScope === 'all'
+                                ? 'bg-slate-800 text-white'
+                                : 'text-slate-600'
+                            }`}
+                          >
+                            전체 누적
+                          </button>
+                        </div>
+                      )}
+
+                      {dateGroups.length === 0 ? (
+                        <p className="text-xs text-slate-500 bg-white border border-slate-200 rounded-lg py-4 text-center">
+                          선택한 월({supplierSummaryMonth})에 등록된 내역이 없습니다.
+                        </p>
+                      ) : (
+                        dateGroups.map((group) => (
+                          <div
+                            key={group.date}
+                            className="bg-white border border-slate-200 rounded-lg overflow-hidden"
+                          >
+                            <div className="px-3 py-1.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs font-mono-num">
+                              <span className="font-semibold text-slate-800">
+                                {group.date}
+                              </span>
+                              <span className="font-bold text-rose-700">
+                                {formatKRW(group.totalAmount)}
+                              </span>
+                            </div>
+                            <div className="divide-y divide-slate-100">
+                              {group.items.map(({ record, resolved }) => (
+                                <div
+                                  key={record.id}
+                                  className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <span className="font-medium text-slate-900 break-words">
+                                      {record.productName}
+                                    </span>
+                                    {record.isOpeningStock && (
+                                      <span className="ml-1.5 inline-flex items-center px-1 py-0.5 rounded text-[9px] font-semibold bg-slate-100 text-slate-600 border border-slate-200">
+                                        기초
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span className="font-mono-num text-slate-700 shrink-0 whitespace-nowrap">
+                                    {formatNumber(resolved.quantity)}개 ·{' '}
+                                    <strong className="text-rose-700">
+                                      {formatKRW(resolved.totalAmount)}
+                                    </strong>
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Desktop Table (>= 768px) */}
+        <div className="hidden md:block overflow-x-auto">
           <table className="w-full text-xs">
             <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
               <tr>
@@ -2740,6 +3210,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           </table>
         </div>
       </section>
+      )}
 
       {/* Live Webcam Capture Modal */}
       {cameraOpen && (
