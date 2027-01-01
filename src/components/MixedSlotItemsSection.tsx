@@ -17,6 +17,7 @@ export interface MixedSlotItemDraft {
 
 export interface MixedSlotResolvedItem {
   itemKey: string;
+  reactKey?: string;
   isPersisted: boolean;
   labelIndex: number;
   productNameVal: string;
@@ -46,6 +47,7 @@ export interface MixedSlotResolvedItem {
   dispenseAmount: number;
   initialAmount: number;
   savedInitialQty: number;
+  hasSavedAudit?: boolean;
   isPendingSync: boolean;
   errorMsg?: string;
 }
@@ -65,12 +67,13 @@ interface MixedSlotItemsSectionProps {
   ) => void;
   onChangeProductName: (itemKey: string, nextName: string) => void;
   onFlush: (itemKey: string) => void;
+  onFocusField?: (itemKey: string) => void;
+  onBlurField?: (itemKey: string) => void;
+  onMorningAuditChange?: (item: MixedSlotResolvedItem, raw: string) => void;
   onRemove: (item: MixedSlotResolvedItem) => void;
 }
 
 export const MixedSlotItemsSection: React.FC<MixedSlotItemsSectionProps> = ({
-  machineId,
-  slotIndex,
   variant,
   isSettlementTab,
   isFieldMode,
@@ -79,7 +82,11 @@ export const MixedSlotItemsSection: React.FC<MixedSlotItemsSectionProps> = ({
   onChangeDraft,
   onChangeProductName,
   onFlush,
+  onFocusField,
+  onBlurField,
+  onMorningAuditChange,
   onRemove,
+  slotIndex,
 }) => {
   if (items.length === 0) return null;
 
@@ -88,14 +95,16 @@ export const MixedSlotItemsSection: React.FC<MixedSlotItemsSectionProps> = ({
   return (
     <div className="space-y-2 pt-2 border-t border-dashed border-violet-200">
       {items.map((item) => {
-        const idPrefix = `mix-${machineId}-${slotIndex}-${item.labelIndex}`;
+        const stableKey = item.reactKey || item.itemKey;
+        const safeId = stableKey.replace(/[^a-zA-Z0-9_-]/g, '_');
+        const idPrefix = `mix-${safeId}`;
         const hasNegativeWarehouse =
           item.warehouseInsufficient ||
           (item.matchedInv !== undefined && item.matchedInv.warehouseQty < 0);
 
         return (
           <div
-            key={item.itemKey}
+            key={stableKey}
             className={`rounded-xl border border-violet-200/90 bg-violet-50/40 ${
               isCompact ? 'p-2.5 space-y-2' : 'p-3 space-y-2.5'
             }`}
@@ -192,9 +201,16 @@ export const MixedSlotItemsSection: React.FC<MixedSlotItemsSectionProps> = ({
                         min={0}
                         value={item.morningAuditStr}
                         placeholder="미입력"
-                        onFocus={(e) => e.target.select()}
+                        onFocus={(e) => {
+                          onFocusField?.(item.itemKey);
+                          e.target.select();
+                        }}
                         onChange={(e) => {
                           const raw = e.target.value;
+                          if (onMorningAuditChange) {
+                            onMorningAuditChange(item, raw);
+                            return;
+                          }
                           if (raw.trim() === '') {
                             onChangeDraft(
                               item.itemKey,
@@ -203,14 +219,22 @@ export const MixedSlotItemsSection: React.FC<MixedSlotItemsSectionProps> = ({
                             );
                             return;
                           }
-                          const counted = Math.max(0, Math.round(Number(raw) || 0));
+                          const parsed = Number(raw);
+                          if (!Number.isFinite(parsed)) return;
+                          const counted = Math.max(0, Math.round(parsed));
                           const nextDisp = Math.max(0, item.defaultStartingStock - counted);
                           onChangeDraft(item.itemKey, {
                             currentQty: raw,
                             dispenseQty: String(nextDisp),
                           });
                         }}
-                        onBlur={() => onFlush(item.itemKey)}
+                        onBlur={() => {
+                          if (onBlurField) {
+                            onBlurField(item.itemKey);
+                          } else {
+                            onFlush(item.itemKey);
+                          }
+                        }}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter') {
                             e.preventDefault();
@@ -247,7 +271,10 @@ export const MixedSlotItemsSection: React.FC<MixedSlotItemsSectionProps> = ({
                         min={0}
                         value={item.dispenseStr}
                         placeholder="0"
-                        onFocus={(e) => e.target.select()}
+                        onFocus={(e) => {
+                          onFocusField?.(item.itemKey);
+                          e.target.select();
+                        }}
                         onChange={(e) => {
                           const raw = e.target.value;
                           onChangeDraft(
@@ -256,7 +283,10 @@ export const MixedSlotItemsSection: React.FC<MixedSlotItemsSectionProps> = ({
                             { skipDebounce: raw === '' }
                           );
                         }}
-                        onBlur={() => onFlush(item.itemKey)}
+                        onBlur={() => {
+                          if (onBlurField) onBlurField(item.itemKey);
+                          else onFlush(item.itemKey);
+                        }}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter') {
                             e.preventDefault();
@@ -320,13 +350,19 @@ export const MixedSlotItemsSection: React.FC<MixedSlotItemsSectionProps> = ({
                           min={0}
                           value={box.value}
                           placeholder="0"
-                          onFocus={(e) => e.target.select()}
+                          onFocus={(e) => {
+                            onFocusField?.(item.itemKey);
+                            e.target.select();
+                          }}
                           onChange={(e) => {
                             onChangeDraft(item.itemKey, {
                               [box.field]: e.target.value,
                             });
                           }}
-                          onBlur={() => onFlush(item.itemKey)}
+                          onBlur={() => {
+                            if (onBlurField) onBlurField(item.itemKey);
+                            else onFlush(item.itemKey);
+                          }}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter') {
                               e.preventDefault();
@@ -375,7 +411,10 @@ export const MixedSlotItemsSection: React.FC<MixedSlotItemsSectionProps> = ({
                       min={0}
                       value={item.initialStr}
                       placeholder="0"
-                      onFocus={(e) => e.target.select()}
+                      onFocus={(e) => {
+                        onFocusField?.(item.itemKey);
+                        e.target.select();
+                      }}
                       onChange={(e) => {
                         const raw = e.target.value;
                         onChangeDraft(
@@ -388,7 +427,10 @@ export const MixedSlotItemsSection: React.FC<MixedSlotItemsSectionProps> = ({
                           }
                         );
                       }}
-                      onBlur={() => onFlush(item.itemKey)}
+                      onBlur={() => {
+                        if (onBlurField) onBlurField(item.itemKey);
+                        else onFlush(item.itemKey);
+                      }}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') {
                           e.preventDefault();
@@ -409,7 +451,10 @@ export const MixedSlotItemsSection: React.FC<MixedSlotItemsSectionProps> = ({
                       step={100}
                       value={item.unitPriceStr}
                       placeholder={String(item.unitPriceNum || 0)}
-                      onFocus={(e) => e.target.select()}
+                      onFocus={(e) => {
+                        onFocusField?.(item.itemKey);
+                        e.target.select();
+                      }}
                       onChange={(e) => {
                         const raw = e.target.value;
                         onChangeDraft(
@@ -418,7 +463,10 @@ export const MixedSlotItemsSection: React.FC<MixedSlotItemsSectionProps> = ({
                           { skipDebounce: raw === '' }
                         );
                       }}
-                      onBlur={() => onFlush(item.itemKey)}
+                      onBlur={() => {
+                        if (onBlurField) onBlurField(item.itemKey);
+                        else onFlush(item.itemKey);
+                      }}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') {
                           e.preventDefault();

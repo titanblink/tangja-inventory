@@ -232,6 +232,8 @@ export interface SlotDailyAutoSyncPayload {
   parLevel?: number;
   slotAlias?: string;
   isMixedItem?: boolean; // true when syncing a secondary mixed product inside a 1종/4종 slot
+  auditConfirmed?: boolean; // true when user explicitly entered a morning audit count (including equal to 전일 잔여)
+  clearEmptyAudit?: boolean; // true when user cleared morning audit input back to blank (removes 0-qty audit marker only)
 }
 
 export interface AutoSyncResult {

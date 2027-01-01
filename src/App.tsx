@@ -1167,6 +1167,7 @@ export default function App() {
         let prevDispenseQty = 0;
         let prevAuditInitQty = 0;
         let prevAuditDispenseQty = 0;
+        let prevHasZeroAuditMarker = false;
         let prevLogUnitPrice = 0;
         let existingInitialId: string | undefined;
         let existingSupplyId: string | undefined;
@@ -1196,6 +1197,7 @@ export default function App() {
           if (isAuditAdjustmentLog(l)) {
             if (l.type === 'dispense') {
               prevAuditDispenseQty += q;
+              if (q === 0) prevHasZeroAuditMarker = true;
               if (!existingAuditDispenseId) {
                 existingAuditDispenseId = l.id;
                 existingAuditDispenseTs = logTs;
@@ -1292,16 +1294,24 @@ export default function App() {
           0,
           currentStartingWithAudit - prevAuditNet + deltaInitial
         );
-        const targetAuditNet =
+        const rawCurrentQty =
           payload.currentQty !== undefined
-            ? Math.max(0, Math.round(Number(payload.currentQty) || 0)) - preAuditStartingStock
+            ? Math.max(0, Math.round(Number(payload.currentQty) || 0))
+            : undefined;
+        const clampedCurrentQty =
+          rawCurrentQty !== undefined
+            ? Math.max(preAuditStartingStock, rawCurrentQty)
+            : undefined;
+        const targetAuditNet =
+          clampedCurrentQty !== undefined
+            ? clampedCurrentQty - preAuditStartingStock
             : prevAuditNet;
         const targetAuditInit = targetAuditNet > 0 ? targetAuditNet : 0;
         const targetAuditDispense = targetAuditNet < 0 ? -targetAuditNet : 0;
 
         const effectiveStarting =
-          payload.currentQty !== undefined
-            ? Math.max(0, Math.round(Number(payload.currentQty) || 0))
+          clampedCurrentQty !== undefined
+            ? clampedCurrentQty
             : Math.max(0, currentStartingWithAudit + deltaInitial);
         const stockAfterSupply = effectiveStarting + targetSupply;
         if (targetDispense > stockAfterSupply) {
@@ -1318,11 +1328,19 @@ export default function App() {
               : prevLogUnitPrice;
 
         const ts = Date.now();
+        const uidSuffix = `${payload.slotIndex}-${Math.random().toString(36).slice(2, 6)}`;
+        const shouldKeepZeroAuditMarker =
+          !payload.clearEmptyAudit &&
+          targetAuditInit === 0 &&
+          targetAuditDispense === 0 &&
+          targetDispense === 0 &&
+          (Boolean(payload.auditConfirmed) ||
+            (prevHasZeroAuditMarker && payload.currentQty === undefined));
         const keptLogs = logs.filter((l) => !isTargetMixedLog(l));
         const rebuilt: SupplyLogItem[] = [];
         if (targetInitial > 0) {
           rebuilt.push({
-            id: existingInitialId || `minit-${ts}-${payload.slotIndex}`,
+            id: existingInitialId || `minit-${ts}-${uidSuffix}`,
             machineId: payload.machineId,
             slotIndex: payload.slotIndex,
             productName: cleanMixedName,
@@ -1336,7 +1354,7 @@ export default function App() {
         }
         if (targetAuditInit > 0) {
           rebuilt.push({
-            id: existingAuditInitId || `madj-init-${ts}-${payload.slotIndex}`,
+            id: existingAuditInitId || `madj-init-${ts}-${uidSuffix}`,
             machineId: payload.machineId,
             slotIndex: payload.slotIndex,
             productName: cleanMixedName,
@@ -1352,7 +1370,7 @@ export default function App() {
         if (hasSupplyBreakdown) {
           if (targetSupplyMorning > 0) {
             rebuilt.push({
-              id: existingSupplyMorningId || existingSupplyId || `msup-am-${ts}-${payload.slotIndex}`,
+              id: existingSupplyMorningId || existingSupplyId || `msup-am-${ts}-${uidSuffix}`,
               machineId: payload.machineId,
               slotIndex: payload.slotIndex,
               productName: cleanMixedName,
@@ -1367,7 +1385,7 @@ export default function App() {
           }
           if (targetSupplyAfternoon > 0) {
             rebuilt.push({
-              id: existingSupplyAfternoonId || `msup-pm-${ts}-${payload.slotIndex}`,
+              id: existingSupplyAfternoonId || `msup-pm-${ts}-${uidSuffix}`,
               machineId: payload.machineId,
               slotIndex: payload.slotIndex,
               productName: cleanMixedName,
@@ -1382,7 +1400,7 @@ export default function App() {
           }
           if (targetSupplyExtra > 0) {
             rebuilt.push({
-              id: existingSupplyExtraId || `msup-ex-${ts}-${payload.slotIndex}`,
+              id: existingSupplyExtraId || `msup-ex-${ts}-${uidSuffix}`,
               machineId: payload.machineId,
               slotIndex: payload.slotIndex,
               productName: cleanMixedName,
@@ -1397,7 +1415,7 @@ export default function App() {
           }
         } else if (targetSupply > 0) {
           rebuilt.push({
-            id: existingSupplyId || `msup-${ts}-${payload.slotIndex}`,
+            id: existingSupplyId || `msup-${ts}-${uidSuffix}`,
             machineId: payload.machineId,
             slotIndex: payload.slotIndex,
             productName: cleanMixedName,
@@ -1411,7 +1429,7 @@ export default function App() {
         }
         if (targetDispense > 0) {
           rebuilt.push({
-            id: existingDispenseId || `mdisp-${ts}-${payload.slotIndex}`,
+            id: existingDispenseId || `mdisp-${ts}-${uidSuffix}`,
             machineId: payload.machineId,
             slotIndex: payload.slotIndex,
             productName: cleanMixedName,
@@ -1425,13 +1443,27 @@ export default function App() {
         }
         if (targetAuditDispense > 0) {
           rebuilt.push({
-            id: existingAuditDispenseId || `madj-disp-${ts}-${payload.slotIndex}`,
+            id: existingAuditDispenseId || `madj-disp-${ts}-${uidSuffix}`,
             machineId: payload.machineId,
             slotIndex: payload.slotIndex,
             productName: cleanMixedName,
             quantity: targetAuditDispense,
             unitPrice: resolvedUnitPrice,
             totalAmount: targetAuditDispense * resolvedUnitPrice,
+            type: 'dispense',
+            memo: AUDIT_LOG_MEMO_PREFIX,
+            isMixed: true,
+            createdAt: existingAuditDispenseTs ?? ts + 6,
+          });
+        } else if (shouldKeepZeroAuditMarker) {
+          rebuilt.push({
+            id: existingAuditDispenseId || `madj-disp-${ts}-${uidSuffix}`,
+            machineId: payload.machineId,
+            slotIndex: payload.slotIndex,
+            productName: cleanMixedName,
+            quantity: 0,
+            unitPrice: resolvedUnitPrice,
+            totalAmount: 0,
             type: 'dispense',
             memo: AUDIT_LOG_MEMO_PREFIX,
             isMixed: true,
@@ -1452,6 +1484,7 @@ export default function App() {
           targetDispense !== prevDispenseQty ||
           targetAuditInit !== prevAuditInitQty ||
           targetAuditDispense !== prevAuditDispenseQty ||
+          shouldKeepZeroAuditMarker !== prevHasZeroAuditMarker ||
           supplyBreakdownChanged ||
           (rebuilt.length > 0 && resolvedUnitPrice !== prevLogUnitPrice);
 

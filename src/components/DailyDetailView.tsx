@@ -238,6 +238,8 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
   const mixedDraftsRef = useRef<Record<string, MixedSlotItemDraft>>({});
   const mixedTimersRef = useRef<Record<string, number>>({});
   const mixedSeqRef = useRef(0);
+  const mixedRowIdMapRef = useRef<Record<string, string>>({});
+  const focusedMixedKeyRef = useRef<string | null>(null);
 
   const activeMachines = useMemo(
     () =>
@@ -394,6 +396,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
         supplyUnlabeled: number;
         dispenseQty: number;
         auditNet: number;
+        hasAuditLog: boolean;
       }
     >();
     for (const log of sortSupplyLogsChronologically(supplyLogs)) {
@@ -414,11 +417,16 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
         supplyUnlabeled: 0,
         dispenseQty: 0,
         auditNet: 0,
+        hasAuditLog: false,
       };
       const qty = Math.max(0, Math.round(Number(log.quantity) || 0));
       if (isAuditAdjustmentLog(log)) {
         const delta = log.type === 'dispense' ? -qty : qty;
-        map.set(fullKey, { ...prev, auditNet: prev.auditNet + delta });
+        map.set(fullKey, {
+          ...prev,
+          auditNet: prev.auditNet + delta,
+          hasAuditLog: true,
+        });
       } else if (log.type === 'initial') {
         map.set(fullKey, { ...prev, initialQty: qty });
       } else if (log.type === 'dispense') {
@@ -518,6 +526,8 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     slotDraftsRef.current = {};
     parDraftsRef.current = {};
     mixedDraftsRef.current = {};
+    mixedRowIdMapRef.current = {};
+    focusedMixedKeyRef.current = null;
     setSlotDrafts({});
     setSlotErrors({});
     setParDrafts({});
@@ -933,23 +943,35 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     });
   };
 
-  const flushMixedItemSync = (fullItemKey: string) => {
+  const flushMixedItemSync = (
+    fullItemKey: string,
+    options?: { keepDraftIfFocused?: boolean }
+  ) => {
     if (mixedTimersRef.current[fullItemKey] !== undefined) {
       window.clearTimeout(mixedTimersRef.current[fullItemKey]);
       delete mixedTimersRef.current[fullItemKey];
     }
     const currentDraft = mixedDraftsRef.current[fullItemKey];
     if (!currentDraft) return;
-    delete mixedDraftsRef.current[fullItemKey];
+
+    const shouldKeepDraft = Boolean(
+      options?.keepDraftIfFocused && focusedMixedKeyRef.current === fullItemKey
+    );
 
     const ctx = latestContextRef.current;
     const prefix = `${ctx.storeScopeKey}::${ctx.dateStr}::`;
-    if (!fullItemKey.startsWith(prefix)) return;
+    if (!fullItemKey.startsWith(prefix)) {
+      if (!shouldKeepDraft) delete mixedDraftsRef.current[fullItemKey];
+      return;
+    }
     const rest = fullItemKey.slice(prefix.length).split('::');
     const machineId = Number(rest[0]);
     const slotIndex = Number(rest[1]);
     const rawItemId = rest.slice(2).join('::');
-    if (!Number.isFinite(machineId) || !Number.isFinite(slotIndex)) return;
+    if (!Number.isFinite(machineId) || !Number.isFinite(slotIndex)) {
+      if (!shouldKeepDraft) delete mixedDraftsRef.current[fullItemKey];
+      return;
+    }
 
     const isPersistedKey = rawItemId.startsWith('p:');
     const persistedName = isPersistedKey ? rawItemId.slice(2) : '';
@@ -971,8 +993,6 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       currentDraft.replenishExtra !== undefined;
 
     if (!cleanName) {
-      mixedDraftsRef.current[fullItemKey] = currentDraft;
-      setMixedDrafts((prev) => ({ ...prev, [fullItemKey]: currentDraft }));
       if (hasPositiveQty) {
         setMixedErrors((prev) => ({
           ...prev,
@@ -994,6 +1014,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       supplyUnlabeled: 0,
       dispenseQty: 0,
       auditNet: 0,
+      hasAuditLog: false,
     };
 
     if (
@@ -1004,14 +1025,10 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
         Number(currentDraft.initialQty) === 0) &&
       !hasPositiveQty
     ) {
-      mixedDraftsRef.current[fullItemKey] = currentDraft;
-      setMixedDrafts((prev) => ({ ...prev, [fullItemKey]: currentDraft }));
       return;
     }
 
     if (!isPersistedKey && !hasAnyQtyDraft) {
-      mixedDraftsRef.current[fullItemKey] = currentDraft;
-      setMixedDrafts((prev) => ({ ...prev, [fullItemKey]: currentDraft }));
       return;
     }
 
@@ -1024,21 +1041,24 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
           : 0;
 
     let syncCurrentQty: number | undefined;
-    if (
-      currentDraft.currentQty !== undefined &&
-      currentDraft.currentQty.trim() !== ''
-    ) {
-      const counted = Math.max(0, Math.round(Number(currentDraft.currentQty) || 0));
-      const allStoresCtx = getAllStores(ctx.state);
-      const activeIdCtx = ctx.state.activeStoreId || allStoresCtx[0]?.id || 'primary';
-      const activeBranchCtx = allStoresCtx.find((b) => b.id === activeIdCtx) ?? allStoresCtx[0];
-      const ctxStockMap = computeBranchSlotStockMap(activeBranchCtx, ctx.dateStr);
-      const ctxSlotStock = getSlotStockFromLogs(ctxStockMap, machineId, slotIndex, cleanName);
-      const ctxPreAuditStarting = Math.max(
-        0,
-        ctxSlotStock - saved.auditNet - saved.supplyQty + saved.dispenseQty
-      );
-      syncCurrentQty = Math.max(ctxPreAuditStarting, counted);
+    let auditConfirmed = false;
+    let clearEmptyAudit = false;
+    if (currentDraft.currentQty !== undefined) {
+      if (currentDraft.currentQty.trim() !== '') {
+        const parsed = Number(currentDraft.currentQty);
+        if (Number.isFinite(parsed)) {
+          // Pass raw counted qty; App.tsx clamps against the freshest preAuditStartingStock
+          syncCurrentQty = Math.max(0, Math.round(parsed));
+          auditConfirmed = true;
+        }
+      } else if (
+        currentDraft.dispenseQty === undefined &&
+        saved.hasAuditLog &&
+        saved.dispenseQty === 0 &&
+        saved.auditNet === 0
+      ) {
+        clearEmptyAudit = true;
+      }
     }
 
     const hasSupplyBreakdownDraft =
@@ -1068,6 +1088,8 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       productName: cleanName,
       unitPrice,
       isMixedItem: true,
+      ...(auditConfirmed ? { auditConfirmed: true } : {}),
+      ...(clearEmptyAudit ? { clearEmptyAudit: true } : {}),
       ...(syncCurrentQty !== undefined ? { currentQty: syncCurrentQty } : {}),
       ...(supplyBreakdown !== undefined
         ? {
@@ -1087,8 +1109,6 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     });
 
     if (!result.ok) {
-      mixedDraftsRef.current[fullItemKey] = currentDraft;
-      setMixedDrafts((prev) => ({ ...prev, [fullItemKey]: currentDraft }));
       setMixedErrors((prev) => ({
         ...prev,
         [fullItemKey]: result.error || '혼합 제품 저장에 실패했습니다.',
@@ -1096,12 +1116,6 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       return;
     }
 
-    setMixedDrafts((prev) => {
-      if (!(fullItemKey in prev)) return prev;
-      const next = { ...prev };
-      delete next[fullItemKey];
-      return next;
-    });
     setMixedErrors((prev) => {
       if (!(fullItemKey in prev)) return prev;
       const next = { ...prev };
@@ -1109,8 +1123,36 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       return next;
     });
 
-    if (!isPersistedKey) {
-      const slotKey = `${ctx.storeScopeKey}::${ctx.dateStr}::${machineId}::${slotIndex}`;
+    const slotKey = `${ctx.storeScopeKey}::${ctx.dateStr}::${machineId}::${slotIndex}`;
+    const stableAuditKey = `${slotKey}::p:${nameKey}`;
+
+    if (!isPersistedKey && cleanName) {
+      mixedRowIdMapRef.current[stableAuditKey] = rawItemId;
+      setSameCountCheckedMap((prev) => {
+        if (!(fullItemKey in prev)) return prev;
+        const val = prev[fullItemKey];
+        const next = { ...prev, [stableAuditKey]: val };
+        delete next[fullItemKey];
+        return next;
+      });
+    }
+
+    // Keep local draft intact while the user is still focused on this card to prevent value flicker
+    if (shouldKeepDraft) {
+      return;
+    }
+
+    if (mixedDraftsRef.current[fullItemKey] === currentDraft) {
+      delete mixedDraftsRef.current[fullItemKey];
+      setMixedDrafts((prev) => {
+        if (!(fullItemKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[fullItemKey];
+        return next;
+      });
+    }
+
+    if (!isPersistedKey && mixedDraftsRef.current[fullItemKey] === undefined) {
       setMixedNewRowsBySlot((prev) => {
         const list = prev[slotKey];
         if (!list) return prev;
@@ -1152,9 +1194,69 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     }
     if (!options?.skipDebounce) {
       mixedTimersRef.current[fullItemKey] = window.setTimeout(() => {
-        flushMixedItemSync(fullItemKey);
+        flushMixedItemSync(fullItemKey, { keepDraftIfFocused: true });
       }, 500);
     }
+  };
+
+  const handleMixedFocusField = (itemKey: string) => {
+    focusedMixedKeyRef.current = itemKey;
+  };
+
+  const handleMixedBlurField = (itemKey: string) => {
+    if (focusedMixedKeyRef.current === itemKey) {
+      focusedMixedKeyRef.current = null;
+    }
+    flushMixedItemSync(itemKey, { keepDraftIfFocused: false });
+  };
+
+  const handleMixedMorningAuditChange = (item: MixedSlotResolvedItem, raw: string) => {
+    const parts = item.itemKey.split('::');
+    const slotKey = parts.slice(0, 4).join('::');
+    const auditKey = item.cleanName
+      ? `${slotKey}::p:${item.cleanName.toLowerCase()}`
+      : item.itemKey;
+
+    if (raw.trim() === '') {
+      setSameCountCheckedMap((prev) => {
+        if (!(auditKey in prev) && !(item.itemKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[auditKey];
+        delete next[item.itemKey];
+        return next;
+      });
+      scheduleMixedItemSync(
+        item.itemKey,
+        { currentQty: '' },
+        { skipDebounce: true }
+      );
+      return;
+    }
+
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return;
+    const counted = Math.max(0, Math.round(parsed));
+    const nextDisp = Math.max(0, item.defaultStartingStock - counted);
+
+    if (counted === item.defaultStartingStock && nextDisp === 0) {
+      setSameCountCheckedMap((prev) => ({
+        ...prev,
+        [auditKey]: String(counted),
+      }));
+    } else {
+      setSameCountCheckedMap((prev) => {
+        if (!(auditKey in prev) && !(item.itemKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[auditKey];
+        delete next[item.itemKey];
+        return next;
+      });
+    }
+
+    scheduleMixedItemSync(item.itemKey, {
+      currentQty: raw,
+      dispenseQty: String(nextDisp),
+    });
   };
 
   const handleAddMixedRow = (machineId: number, slotIndex: number) => {
@@ -1185,11 +1287,26 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     item: MixedSlotResolvedItem
   ) => {
     const fullItemKey = item.itemKey;
+    const slotKey = getSlotScopeKey(machineId, slotIndex);
+    const stableAuditKey = item.cleanName
+      ? `${slotKey}::p:${item.cleanName.toLowerCase()}`
+      : fullItemKey;
+    if (focusedMixedKeyRef.current === fullItemKey) {
+      focusedMixedKeyRef.current = null;
+    }
     if (mixedTimersRef.current[fullItemKey] !== undefined) {
       window.clearTimeout(mixedTimersRef.current[fullItemKey]);
       delete mixedTimersRef.current[fullItemKey];
     }
     delete mixedDraftsRef.current[fullItemKey];
+    delete mixedRowIdMapRef.current[stableAuditKey];
+    setSameCountCheckedMap((prev) => {
+      if (!(fullItemKey in prev) && !(stableAuditKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[fullItemKey];
+      delete next[stableAuditKey];
+      return next;
+    });
     setMixedDrafts((prev) => {
       if (!(fullItemKey in prev)) return prev;
       const next = { ...prev };
@@ -1204,7 +1321,6 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     });
 
     if (!item.isPersisted) {
-      const slotKey = getSlotScopeKey(machineId, slotIndex);
       const rawItemId = fullItemKey.slice(slotKey.length + 2);
       setMixedNewRowsBySlot((prev) => {
         const list = prev[slotKey];
@@ -1818,7 +1934,11 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
         .filter((rawId) => {
           const dk = `${slotKey}::${rawId}`;
           const dn = normalizeProductName(mixedDrafts[dk]?.productName || '').toLowerCase();
-          return !dn || !persistedKeys.has(dn);
+          if (!dn || !persistedKeys.has(dn)) return true;
+          // If the user is actively focused or still has a pending draft on this new row,
+          // keep rendering it via the persisted entry instead of dropping its draft.
+          if (focusedMixedKeyRef.current === dk) return true;
+          return false;
         })
         .map((rawId) => ({
           itemKey: `${slotKey}::${rawId}`,
@@ -1828,12 +1948,30 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
         })),
     ];
 
-    return entries.map((entry, idx) => {
+    // Deduplicate when a focused new row matches a newly persisted product so only one card renders
+    const focusedNewNameKeys = new Set<string>();
+    for (const e of entries) {
+      if (!e.isPersisted) {
+        const dn = normalizeProductName(mixedDrafts[e.itemKey]?.productName || '').toLowerCase();
+        if (dn && persistedKeys.has(dn)) focusedNewNameKeys.add(dn);
+      }
+    }
+    const visibleEntries = entries.filter((e) => {
+      if (e.isPersisted) {
+        return !focusedNewNameKeys.has(normalizeProductName(e.persistedName).toLowerCase());
+      }
+      return true;
+    });
+
+    return visibleEntries.map((entry, idx) => {
       const draft = mixedDrafts[entry.itemKey] ?? {};
       const productNameVal =
         draft.productName !== undefined ? draft.productName : entry.persistedName;
       const cleanName = normalizeProductName(productNameVal);
       const nameKey = cleanName.toLowerCase();
+      const stableAuditKey = nameKey ? `${slotKey}::p:${nameKey}` : entry.itemKey;
+      const mappedRawId = entry.isPersisted && nameKey ? mixedRowIdMapRef.current[stableAuditKey] : undefined;
+      const reactKey = mappedRawId ? `${slotKey}::${mappedRawId}` : entry.itemKey;
 
       const saved = nameKey
         ? mixedDayLogsBySlotProduct.get(`${machineId}::${slotIndex}::${nameKey}`) ?? {
@@ -1845,6 +1983,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
             supplyUnlabeled: 0,
             dispenseQty: 0,
             auditNet: 0,
+            hasAuditLog: false,
           }
         : {
             initialQty: 0,
@@ -1855,6 +1994,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
             supplyUnlabeled: 0,
             dispenseQty: 0,
             auditNet: 0,
+            hasAuditLog: false,
           };
 
       const slotStock = cleanName
@@ -1930,17 +2070,24 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
         0,
         defaultStartingStock + saved.auditNet - saved.dispenseQty
       );
-      const hasSavedAudit = saved.dispenseQty > 0 || saved.auditNet !== 0;
+      const hasSavedAudit =
+        saved.dispenseQty > 0 || saved.auditNet !== 0 || saved.hasAuditLog;
       const morningAuditStr =
         draft.currentQty !== undefined
           ? draft.currentQty
-          : hasSavedAudit
-            ? String(defaultCountedStock)
-            : '';
+          : sameCountCheckedMap[stableAuditKey] !== undefined
+            ? sameCountCheckedMap[stableAuditKey]
+            : sameCountCheckedMap[entry.itemKey] !== undefined
+              ? sameCountCheckedMap[entry.itemKey]
+              : hasSavedAudit
+                ? String(defaultCountedStock)
+                : '';
       const isMorningAuditEntered = morningAuditStr.trim() !== '';
-      const morningAuditNum = isMorningAuditEntered
-        ? Math.max(0, Math.round(Number(morningAuditStr) || 0))
-        : null;
+      const parsedAudit = isMorningAuditEntered ? Number(morningAuditStr) : NaN;
+      const morningAuditNum =
+        isMorningAuditEntered && Number.isFinite(parsedAudit)
+          ? Math.max(0, Math.round(parsedAudit))
+          : null;
 
       const deltaInit = initNum - saved.initialQty;
       const deltaRep = repNum - saved.supplyQty;
@@ -1972,6 +2119,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
 
       return {
         itemKey: entry.itemKey,
+        reactKey,
         isPersisted: entry.isPersisted,
         labelIndex: idx + 2,
         productNameVal,
@@ -2001,6 +2149,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
         dispenseAmount: dispNum * unitPriceNum,
         initialAmount: initNum * unitPriceNum,
         savedInitialQty: saved.initialQty,
+        hasSavedAudit,
         isPendingSync: Object.keys(draft).length > 0,
         errorMsg: mixedErrors[entry.itemKey],
       };
@@ -2051,6 +2200,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     mixedDrafts,
     mixedNewRowsBySlot,
     mixedErrors,
+    sameCountCheckedMap,
     mixedDayLogsBySlotProduct,
     branchSlotStockMap,
     activeBranch.dailyRecords,
@@ -3560,7 +3710,8 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                         item.saved.supplyQty > 0 ||
                         item.saved.dispenseQty > 0 ||
                         item.saved.auditNet !== 0 ||
-                        Boolean(sameCountCheckedMap[item.scopeKey]);
+                        Boolean(sameCountCheckedMap[item.scopeKey]) ||
+                        mixedItems.some((m) => m.hasSavedAudit);
 
                       return (
                         <div
@@ -4161,6 +4312,9 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                             onChangeDraft={scheduleMixedItemSync}
                             onChangeProductName={handleChangeMixedProductName}
                             onFlush={flushMixedItemSync}
+                            onFocusField={handleMixedFocusField}
+                            onBlurField={handleMixedBlurField}
+                            onMorningAuditChange={handleMixedMorningAuditChange}
                             onRemove={(mixedItem) =>
                               handleRemoveMixedItem(
                                 selectedMachine.id,
@@ -5118,7 +5272,8 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                     singleComputed.saved.supplyQty > 0 ||
                     singleComputed.saved.dispenseQty > 0 ||
                     singleComputed.saved.auditNet !== 0 ||
-                    Boolean(sameCountCheckedMap[singleComputed.scopeKey]);
+                    Boolean(sameCountCheckedMap[singleComputed.scopeKey]) ||
+                    singleMixedItems.some((m) => m.hasSavedAudit);
 
                   return (
                     <div
@@ -5726,6 +5881,9 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                           onChangeDraft={scheduleMixedItemSync}
                           onChangeProductName={handleChangeMixedProductName}
                           onFlush={flushMixedItemSync}
+                          onFocusField={handleMixedFocusField}
+                          onBlurField={handleMixedBlurField}
+                          onMorningAuditChange={handleMixedMorningAuditChange}
                           onRemove={(mixedItem) =>
                             handleRemoveMixedItem(
                               selectedMachine.id,

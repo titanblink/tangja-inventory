@@ -102,7 +102,7 @@ service cloud.firestore {
         && data.machineRevenues is map
         && data.machineRevenues.size() <= 100
         && data.supplyLogs is list
-        && data.supplyLogs.size() <= 100
+        && data.supplyLogs.size() <= 500
         && (data.supplyLogs.size() == 0 || data.supplyLogs[0] is map)
         && data.note is string && data.note.size() <= 300
         && data.updatedAt is timestamp;

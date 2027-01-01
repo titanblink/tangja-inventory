@@ -136,7 +136,7 @@ function sanitizeDailyLedgerPayload(uid: string, record: DailyRecord) {
       cleanRevenues[String(key)] = num;
     }
   }
-  const cleanLogs = (record.supplyLogs || []).slice(0, 100).map((log) => ({
+  const cleanLogs = (record.supplyLogs || []).slice(0, 500).map((log) => ({
     id: String(log.id),
     machineId: Math.round(Number(log.machineId) || 1),
     slotIndex: Math.round(Number(log.slotIndex) || 1),

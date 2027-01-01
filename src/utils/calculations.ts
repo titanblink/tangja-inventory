@@ -722,7 +722,9 @@ export function computeDaySupplyByMachine(
     const qty = Math.max(0, Math.round(Number(log.quantity) || 0));
     const unitPrice = Math.max(0, Math.round(Number(log.unitPrice) || 0));
     const rawAmount = Number(log.totalAmount) || 0;
-    const slotKey = `${log.machineId}::${log.slotIndex}`;
+    const slotKey = log.isMixed
+      ? `${log.machineId}::${log.slotIndex}::mix::${normalizeProductName(log.productName || '').toLowerCase()}`
+      : `${log.machineId}::${log.slotIndex}`;
 
     if (log.type === 'initial') {
       const prev = slotInitMap.get(slotKey) ?? {
