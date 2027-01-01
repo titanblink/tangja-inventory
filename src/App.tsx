@@ -2918,6 +2918,85 @@ export default function App() {
     );
   };
 
+  const handleUpdatePurchaseDetails = (
+    purchaseId: string,
+    patch: { date?: string; productName?: string }
+  ) => {
+    const hasDate = patch.date !== undefined;
+    const hasName = patch.productName !== undefined;
+    const nextDate = hasDate ? (patch.date || '').trim() : undefined;
+    const nextProductName = hasName ? (patch.productName || '').trim().slice(0, 100) : undefined;
+
+    if (hasDate) {
+      if (!nextDate || !/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) {
+        showToast('날짜는 YYYY-MM-DD 형식으로 입력해주세요.');
+        return;
+      }
+      const [y, m, d] = nextDate.split('-').map(Number);
+      const checkDate = new Date(y, m - 1, d);
+      if (
+        checkDate.getFullYear() !== y ||
+        checkDate.getMonth() !== m - 1 ||
+        checkDate.getDate() !== d
+      ) {
+        showToast('유효하지 않은 날짜입니다. 다시 확인해주세요.');
+        return;
+      }
+    }
+
+    if (hasName && !nextProductName) {
+      showToast('제품명을 입력해주세요.');
+      return;
+    }
+
+    let updatedRecord: PurchaseRecord | null = null;
+    let dateChanged = false;
+    let nameChanged = false;
+
+    updateAppState((prev) => {
+      const target = prev.purchases.find((p) => p.id === purchaseId);
+      if (!target) return prev;
+      const effDate = nextDate !== undefined ? nextDate : target.date;
+      const effName = nextProductName !== undefined ? nextProductName : target.productName;
+      if (effDate === target.date && effName === target.productName) return prev;
+
+      dateChanged = effDate !== target.date;
+      nameChanged = effName !== target.productName;
+      updatedRecord = { ...target, date: effDate, productName: effName };
+
+      const nextPurchases = prev.purchases.map((p) =>
+        p.id === purchaseId ? (updatedRecord as PurchaseRecord) : p
+      );
+      const allStores = getAllStores(prev);
+      const nextStores: StoreBranch[] = allStores.map((b) => ({
+        ...b,
+        purchases: nextPurchases,
+      }));
+
+      return {
+        ...prev,
+        purchases: nextPurchases,
+        stores: nextStores,
+      };
+    });
+
+    if ((!dateChanged && !nameChanged) || !updatedRecord) return;
+
+    if (user) {
+      updatePurchasesBatch(user.uid, [updatedRecord]);
+    }
+
+    if (nameChanged) {
+      showToast(
+        '제품명이 수정되었습니다. 재고·단가 정합성을 위해 [로그 기준 재고 재계산]을 권장합니다.'
+      );
+    } else {
+      showToast(
+        '날짜가 수정되었습니다. 재고·월별 집계 정합성을 위해 [로그 기준 재고 재계산]을 권장합니다.'
+      );
+    }
+  };
+
   const handleDeletePurchase = (purchaseId: string) => {
     const updatedMachinesToSync: Array<{ storeId: string; machine: MachineConfig }> = [];
 
@@ -4370,6 +4449,7 @@ export default function App() {
             onChangeFocusedDate={(d) => setInventoryFocusedDate(d)}
             onAddPurchases={handleAddPurchases}
             onUpdatePurchaseDate={handleUpdatePurchaseDate}
+            onUpdatePurchaseDetails={handleUpdatePurchaseDetails}
             onDeletePurchase={handleDeletePurchase}
             onEditInventoryProducts={handleEditInventoryProducts}
             onDeleteInventoryProducts={handleDeleteInventoryProducts}

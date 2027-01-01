@@ -44,6 +44,10 @@ interface InventoryViewProps {
   onChangeFocusedDate: (dateStr: string) => void;
   onAddPurchases: (items: Omit<PurchaseRecord, 'id' | 'createdAt'>[]) => void;
   onUpdatePurchaseDate: (purchaseId: string, nextDate: string) => void;
+  onUpdatePurchaseDetails: (
+    purchaseId: string,
+    patch: { date?: string; productName?: string }
+  ) => void;
   onDeletePurchase: (purchaseId: string) => void;
   onEditInventoryProducts: (edits: InventoryProductEdit[]) => void;
   onDeleteInventoryProducts: (productNames: string[]) => void;
@@ -68,6 +72,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   onChangeFocusedDate,
   onAddPurchases,
   onUpdatePurchaseDate,
+  onUpdatePurchaseDetails,
   onDeletePurchase,
   onEditInventoryProducts,
   onDeleteInventoryProducts,
@@ -140,27 +145,39 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   >('all');
   const [editingDatePurchase, setEditingDatePurchase] = useState<PurchaseRecord | null>(null);
   const [editDateValue, setEditDateValue] = useState<string>('');
+  const [editProductNameValue, setEditProductNameValue] = useState<string>('');
+  const [editFocusField, setEditFocusField] = useState<'date' | 'name'>('name');
   const [editDateError, setEditDateError] = useState<string>('');
 
-  const openEditPurchaseDateModal = (purchase: PurchaseRecord) => {
+  const openEditPurchaseDateModal = (
+    purchase: PurchaseRecord,
+    focusField: 'date' | 'name' = 'date'
+  ) => {
     setEditingDatePurchase(purchase);
     setEditDateValue(purchase.date);
+    setEditProductNameValue(purchase.productName);
+    setEditFocusField(focusField);
     setEditDateError('');
   };
 
   const handleSubmitEditPurchaseDate = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingDatePurchase) return;
-    const trimmed = editDateValue.trim();
-    if (!trimmed) {
+    const trimmedName = editProductNameValue.trim();
+    if (!trimmedName) {
+      setEditDateError('제품명을 입력해주세요.');
+      return;
+    }
+    const trimmedDate = editDateValue.trim();
+    if (!trimmedDate) {
       setEditDateError('입고 날짜를 선택해주세요.');
       return;
     }
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmedDate)) {
       setEditDateError('YYYY-MM-DD 형식으로 입력해주세요.');
       return;
     }
-    const [y, m, d] = trimmed.split('-').map(Number);
+    const [y, m, d] = trimmedDate.split('-').map(Number);
     const checkDate = new Date(y, m - 1, d);
     if (
       checkDate.getFullYear() !== y ||
@@ -170,8 +187,13 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       setEditDateError('존재하지 않는 날짜입니다. 다시 확인해주세요.');
       return;
     }
-    if (trimmed !== editingDatePurchase.date) {
-      onUpdatePurchaseDate(editingDatePurchase.id, trimmed);
+    const dateChanged = trimmedDate !== editingDatePurchase.date;
+    const nameChanged = trimmedName !== editingDatePurchase.productName;
+    if (dateChanged || nameChanged) {
+      onUpdatePurchaseDetails(editingDatePurchase.id, {
+        ...(dateChanged ? { date: trimmedDate } : {}),
+        ...(nameChanged ? { productName: trimmedName } : {}),
+      });
     }
     setEditingDatePurchase(null);
     setEditDateError('');
@@ -930,6 +952,134 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       .filter((p) => (focusedDate ? p.date === focusedDate : true))
       .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt));
   }, [state.purchases, focusedDate]);
+
+  const [expandedHistoryGroups, setExpandedHistoryGroups] = useState<Set<string>>(
+    () => new Set()
+  );
+
+  const purchaseHistoryGroups = useMemo(() => {
+    const UNSPECIFIED = '거래처 미지정';
+    const map = new Map<
+      string,
+      {
+        key: string;
+        date: string;
+        supplier: string;
+        isUnspecifiedSupplier: boolean;
+        latestCreatedAt: string;
+        items: Array<{
+          record: PurchaseRecord;
+          resolved: ReturnType<typeof resolvePurchaseAmounts>;
+        }>;
+        totalQty: number;
+        totalSupply: number;
+        totalVat: number;
+        totalAmount: number;
+        actualSpendAmount: number;
+        hasOpeningStock: boolean;
+        allOpeningStock: boolean;
+        hasLockerPool: boolean;
+        hasScan: boolean;
+        hasManual: boolean;
+        distinctProductNames: string[];
+      }
+    >();
+
+    for (const p of purchaseHistory) {
+      const dateKey = p.date || '날짜 미지정';
+      const cleanSupplier = (p.supplier || '').trim();
+      const isUnspecifiedSupplier = !cleanSupplier;
+      const supplierLabel = isUnspecifiedSupplier ? UNSPECIFIED : cleanSupplier;
+      const groupKey = `${dateKey}::${supplierLabel}`;
+      const resolved = resolvePurchaseAmounts(p);
+
+      let g = map.get(groupKey);
+      if (!g) {
+        g = {
+          key: groupKey,
+          date: dateKey,
+          supplier: supplierLabel,
+          isUnspecifiedSupplier,
+          latestCreatedAt: p.createdAt || '',
+          items: [],
+          totalQty: 0,
+          totalSupply: 0,
+          totalVat: 0,
+          totalAmount: 0,
+          actualSpendAmount: 0,
+          hasOpeningStock: false,
+          allOpeningStock: true,
+          hasLockerPool: false,
+          hasScan: false,
+          hasManual: false,
+          distinctProductNames: [],
+        };
+        map.set(groupKey, g);
+      }
+
+      g.items.push({ record: p, resolved });
+      if ((p.createdAt || '') > g.latestCreatedAt) {
+        g.latestCreatedAt = p.createdAt || '';
+      }
+      g.totalQty += resolved.quantity;
+      g.totalSupply += resolved.supplyAmount;
+      g.totalVat += resolved.vatAmount;
+      g.totalAmount += resolved.totalAmount;
+      if (p.isOpeningStock) {
+        g.hasOpeningStock = true;
+      } else {
+        g.allOpeningStock = false;
+        g.actualSpendAmount += resolved.totalAmount;
+      }
+      if (p.isLockerPool) g.hasLockerPool = true;
+      if (p.source === 'invoice-scan') g.hasScan = true;
+      else g.hasManual = true;
+      const prodNameTrimmed = p.productName.trim();
+      if (
+        prodNameTrimmed &&
+        !g.distinctProductNames.some(
+          (n) => n.toLowerCase() === prodNameTrimmed.toLowerCase()
+        )
+      ) {
+        g.distinctProductNames.push(prodNameTrimmed);
+      }
+    }
+
+    const groups = Array.from(map.values()).sort((a, b) => {
+      const dateCmp = b.date.localeCompare(a.date);
+      if (dateCmp !== 0) return dateCmp;
+      const createdCmp = b.latestCreatedAt.localeCompare(a.latestCreatedAt);
+      if (createdCmp !== 0) return createdCmp;
+      if (a.isUnspecifiedSupplier !== b.isUnspecifiedSupplier) {
+        return a.isUnspecifiedSupplier ? 1 : -1;
+      }
+      return a.supplier.localeCompare(b.supplier, 'ko');
+    });
+
+    for (const g of groups) {
+      g.items.sort((a, b) =>
+        (b.record.createdAt || '').localeCompare(a.record.createdAt || '')
+      );
+    }
+    return groups;
+  }, [purchaseHistory]);
+
+  const toggleHistoryGroup = (groupKey: string) => {
+    setExpandedHistoryGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupKey)) next.delete(groupKey);
+      else next.add(groupKey);
+      return next;
+    });
+  };
+
+  const expandAllHistoryGroups = () => {
+    setExpandedHistoryGroups(new Set(purchaseHistoryGroups.map((g) => g.key)));
+  };
+
+  const collapseAllHistoryGroups = () => {
+    setExpandedHistoryGroups(new Set());
+  };
 
   const [supplierSummaryMonth, setSupplierSummaryMonth] = useState<string>(() =>
     (focusedDate || getTodayStr()).slice(0, 7)
@@ -2533,17 +2683,38 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       </section>
       )}
 
-      {/* Purchase History Table */}
+      {/* Purchase History Table (Grouped by Date + Supplier) */}
       {activeSectionTab === 'history' && (
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-sm sm:text-base font-semibold text-slate-900">
-              사입 내역서 ({purchaseHistory.length}건 · 공용 창고 · 부가세 포함 실지출 기준)
+              사입 내역서 ({purchaseHistoryGroups.length}그룹 · 총 {purchaseHistory.length}건)
             </h2>
+            <p className="text-[11px] sm:text-xs text-slate-500 mt-0.5">
+              사입일 + 거래처 단위로 묶어 표시합니다. 그룹을 클릭하면 개별 품목 수정(제품명·날짜)·삭제가 펼쳐집니다.
+            </p>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {purchaseHistoryGroups.length > 0 && (
+              <div className="inline-flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg border border-slate-200">
+                <button
+                  type="button"
+                  onClick={expandAllHistoryGroups}
+                  className="px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-white rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  전체 펼치기
+                </button>
+                <button
+                  type="button"
+                  onClick={collapseAllHistoryGroups}
+                  className="px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:bg-white rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  전체 접기
+                </button>
+              </div>
+            )}
             <input
               type="date"
               value={focusedDate}
@@ -2554,7 +2725,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               <button
                 type="button"
                 onClick={onClearFocusedDate}
-                className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 border border-slate-200 rounded-lg cursor-pointer"
+                className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 border border-slate-200 rounded-lg cursor-pointer whitespace-nowrap"
               >
                 전체 날짜
               </button>
@@ -2562,72 +2733,214 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           </div>
         </div>
 
-        {/* Mobile/Tablet Card List (< 768px) */}
-        <div className="md:hidden divide-y divide-slate-100">
-          {purchaseHistory.length === 0 ? (
+        {/* Mobile/Tablet Grouped Card List (< 768px) */}
+        <div className="md:hidden divide-y divide-slate-200">
+          {purchaseHistoryGroups.length === 0 ? (
             <div className="py-10 text-center text-xs text-slate-500">
               해당 조건의 사입 내역이 없습니다.
             </div>
           ) : (
-            purchaseHistory.map((p) => {
-              const resolved = resolvePurchaseAmounts(p);
+            purchaseHistoryGroups.map((group) => {
+              const isExpanded = expandedHistoryGroups.has(group.key);
+              const firstName =
+                group.distinctProductNames[0] ||
+                group.items[0]?.record.productName ||
+                '-';
+              const extraSpecies = Math.max(0, group.distinctProductNames.length - 1);
+              const sourceLabel =
+                group.hasScan && group.hasManual
+                  ? `혼합(${group.items.length}건)`
+                  : group.hasScan
+                    ? '명세서 스캔'
+                    : '직접 입력';
+
               return (
-                <div key={p.id} className="px-3.5 py-3 space-y-1.5">
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="font-mono-num shrink-0">{p.date}</span>
-                      <span>·</span>
-                      <span className="truncate">{p.supplier || '거래처 미지정'}</span>
-                      {p.isOpeningStock && (
-                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600 border border-slate-200 shrink-0">
-                          기초
+                <div key={group.key}>
+                  <button
+                    type="button"
+                    aria-expanded={isExpanded}
+                    onClick={() => toggleHistoryGroup(group.key)}
+                    className={`w-full px-3.5 py-3 text-left transition-colors cursor-pointer ${
+                      isExpanded ? 'bg-blue-50/55' : 'hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="font-mono-num font-semibold text-slate-700 shrink-0">
+                          {group.date}
+                        </span>
+                        <span>·</span>
+                        <span
+                          className={`truncate ${
+                            group.isUnspecifiedSupplier
+                              ? 'text-slate-400'
+                              : 'text-slate-700 font-medium'
+                          }`}
+                        >
+                          {group.supplier}
+                        </span>
+                      </div>
+                      <span className="inline-flex items-center gap-1 shrink-0 text-slate-500">
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 whitespace-nowrap">
+                          {sourceLabel}
+                        </span>
+                        {isExpanded ? (
+                          <ChevronDown className="w-4 h-4 text-blue-600" />
+                        ) : (
+                          <ChevronRight className="w-4 h-4 text-slate-400" />
+                        )}
+                      </span>
+                    </div>
+
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                      <p className="text-sm font-semibold text-slate-900 break-words leading-snug">
+                        {firstName}
+                      </p>
+                      {extraSpecies > 0 && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-50 text-blue-700 border border-blue-200 whitespace-nowrap">
+                          외 {extraSpecies}종
                         </span>
                       )}
-                      {p.isLockerPool && (
-                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-pink-50 text-pink-700 border border-pink-200 shrink-0">
+                      {group.hasOpeningStock && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600 border border-slate-200 whitespace-nowrap">
+                          {group.allOpeningStock ? '기초 제외' : '기초 포함'}
+                        </span>
+                      )}
+                      {group.hasLockerPool && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-pink-50 text-pink-700 border border-pink-200 whitespace-nowrap">
                           공용
                         </span>
                       )}
                     </div>
-                  </div>
-                  <p className="text-sm font-semibold text-slate-900 break-words leading-snug">
-                    {p.productName}
-                  </p>
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="text-xs font-mono-num text-slate-600">
-                      <span>
-                        {formatNumber(resolved.quantity)}개 × {formatKRW(resolved.unitPrice)} ={' '}
+
+                    <div className="mt-1.5 flex items-center justify-between gap-2 text-xs font-mono-num">
+                      <span className="text-slate-600">
+                        {group.items.length}건 · 총{' '}
+                        <strong className="text-slate-900">
+                          {formatNumber(group.totalQty)}개
+                        </strong>
                       </span>
-                      <strong className="text-sm font-bold text-rose-700">
-                        {formatKRW(resolved.totalAmount)}
-                      </strong>
+                      <div className="text-right">
+                        <strong
+                          className={`text-sm font-bold ${
+                            group.allOpeningStock ? 'text-slate-500' : 'text-rose-700'
+                          }`}
+                        >
+                          {formatKRW(
+                            group.allOpeningStock
+                              ? group.totalAmount
+                              : group.actualSpendAmount
+                          )}
+                        </strong>
+                        {!group.allOpeningStock && group.hasOpeningStock && (
+                          <span className="block text-[10px] font-sans text-slate-400">
+                            기초 제외 실지출
+                          </span>
+                        )}
+                      </div>
                     </div>
-                    <div className="inline-flex items-center gap-0.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => openEditPurchaseDateModal(p)}
-                        aria-label="사입 날짜 수정"
-                        className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-md cursor-pointer"
-                      >
-                        <Pencil className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onDeletePurchase(p.id)}
-                        aria-label="사입 내역 삭제"
-                        className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-md cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                  </button>
+
+                  {isExpanded && (
+                    <div className="bg-slate-50/80 border-t border-slate-200/80 px-3 py-2.5 space-y-2">
+                      {group.items.map(({ record: p, resolved }) => (
+                        <div
+                          key={p.id}
+                          className="bg-white border border-slate-200 rounded-lg px-3 py-2.5 space-y-1.5"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1">
+                                <span className="text-xs font-semibold text-slate-900 break-words">
+                                  {p.productName}
+                                </span>
+                                {p.isOpeningStock && (
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-semibold bg-slate-100 text-slate-600 border border-slate-200">
+                                    기초
+                                  </span>
+                                )}
+                                {p.isLockerPool && (
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-semibold bg-pink-50 text-pink-700 border border-pink-200">
+                                    공용
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-0.5 text-[10px] text-slate-500">
+                                {p.source === 'invoice-scan' ? '명세서 스캔' : '직접 입력'} ·{' '}
+                                공급가 {formatKRW(resolved.supplyAmount)} + VAT{' '}
+                                {formatKRW(resolved.vatAmount)}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100">
+                            <div className="text-xs font-mono-num text-slate-600">
+                              <span>
+                                {formatNumber(resolved.quantity)}개 × {formatKRW(resolved.unitPrice)} ={' '}
+                              </span>
+                              <strong
+                                className={`font-bold ${
+                                  p.isOpeningStock ? 'text-slate-500' : 'text-rose-700'
+                                }`}
+                              >
+                                {formatKRW(resolved.totalAmount)}
+                              </strong>
+                            </div>
+                            <div className="inline-flex items-center gap-0.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => openEditPurchaseDateModal(p, 'name')}
+                                aria-label="제품명 수정"
+                                title="제품명 수정"
+                                className="inline-flex items-center gap-0.5 px-1.5 py-1 text-[10px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded cursor-pointer whitespace-nowrap"
+                              >
+                                <Pencil className="w-3 h-3" />
+                                <span>제품명</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openEditPurchaseDateModal(p, 'date')}
+                                aria-label="사입 날짜 수정"
+                                title="입고 날짜 수정"
+                                className="p-1.5 text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded cursor-pointer"
+                              >
+                                <Calendar className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onDeletePurchase(p.id)}
+                                aria-label="사입 내역 삭제"
+                                title="사입 내역 삭제"
+                                className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+
+                      <div className="px-2.5 py-1.5 bg-slate-100 border border-slate-200/80 rounded-lg flex items-center justify-between text-[11px] font-mono-num">
+                        <span className="font-sans font-semibold text-slate-700">
+                          소계 ({group.items.length}건 · {formatNumber(group.totalQty)}개)
+                        </span>
+                        <span className="font-bold text-slate-900">
+                          {formatKRW(
+                            group.allOpeningStock
+                              ? group.totalAmount
+                              : group.actualSpendAmount
+                          )}
+                        </span>
+                      </div>
                     </div>
-                  </div>
+                  )}
                 </div>
               );
             })
           )}
         </div>
 
-        {/* Desktop Table (>= 768px) */}
+        {/* Desktop Grouped Accordion Table (>= 768px) */}
         <div className="hidden md:block overflow-x-auto">
           <table className="w-full text-xs">
             <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
@@ -2635,101 +2948,289 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 <th className="py-2.5 px-4 text-left font-medium">사입일</th>
                 <th className="py-2.5 px-3 text-left font-medium">거래처</th>
                 <th className="py-2.5 px-3 text-left font-medium">제품명</th>
-                <th className="py-2.5 px-3 text-left font-medium">입력방식</th>
-                <th className="py-2.5 px-3 text-right font-medium">수량</th>
-                <th className="py-2.5 px-3 text-right font-medium">실단가 (VAT포함)</th>
-                <th className="py-2.5 px-3 text-right font-medium">공급가액</th>
-                <th className="py-2.5 px-3 text-right font-medium">부가세 (VAT)</th>
-                <th className="py-2.5 px-4 text-right font-medium">총금액 (실지출)</th>
+                <th className="py-2.5 px-3 text-left font-medium whitespace-nowrap">입력방식</th>
+                <th className="py-2.5 px-3 text-right font-medium whitespace-nowrap">수량</th>
+                <th className="py-2.5 px-3 text-right font-medium whitespace-nowrap">
+                  실단가 (VAT포함)
+                </th>
+                <th className="py-2.5 px-3 text-right font-medium whitespace-nowrap">공급가액</th>
+                <th className="py-2.5 px-3 text-right font-medium whitespace-nowrap">
+                  부가세 (VAT)
+                </th>
+                <th className="py-2.5 px-4 text-right font-medium whitespace-nowrap">
+                  총금액 (실지출)
+                </th>
                 <th className="py-2.5 px-3 text-right font-medium whitespace-nowrap">관리</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {purchaseHistory.length === 0 ? (
+              {purchaseHistoryGroups.length === 0 ? (
                 <tr>
                   <td colSpan={10} className="py-8 text-center text-slate-500">
                     해당 조건의 사입 내역이 없습니다.
                   </td>
                 </tr>
               ) : (
-                purchaseHistory.map((p) => {
-                  const resolved = resolvePurchaseAmounts(p);
+                purchaseHistoryGroups.map((group) => {
+                  const isExpanded = expandedHistoryGroups.has(group.key);
+                  const firstName =
+                    group.distinctProductNames[0] ||
+                    group.items[0]?.record.productName ||
+                    '-';
+                  const extraSpecies = Math.max(0, group.distinctProductNames.length - 1);
+                  const sourceLabel =
+                    group.hasScan && group.hasManual
+                      ? `혼합(${group.items.length}건)`
+                      : group.hasScan
+                        ? '명세서 스캔'
+                        : '직접 입력';
+
                   return (
-                    <tr key={p.id} className="hover:bg-slate-50/70">
-                      <td className="py-2.5 px-4 font-mono-num text-slate-600">
-                        <button
-                          type="button"
-                          onClick={() => openEditPurchaseDateModal(p)}
-                          title="클릭하여 입고 날짜 수정"
-                          className="inline-flex items-center gap-1 hover:text-blue-700 hover:underline underline-offset-2 cursor-pointer whitespace-nowrap"
+                    <React.Fragment key={group.key}>
+                      {/* Collapsed / Group Header Row */}
+                      <tr
+                        onClick={() => toggleHistoryGroup(group.key)}
+                        className={`cursor-pointer transition-colors ${
+                          isExpanded
+                            ? 'bg-blue-50/70 hover:bg-blue-50'
+                            : 'hover:bg-slate-50/90'
+                        }`}
+                      >
+                        <td className="py-2.5 px-4 font-mono-num font-semibold text-slate-700 whitespace-nowrap">
+                          {group.date}
+                        </td>
+                        <td
+                          className={`py-2.5 px-3 whitespace-nowrap ${
+                            group.isUnspecifiedSupplier
+                              ? 'text-slate-400'
+                              : isExpanded
+                                ? 'text-blue-800 font-semibold'
+                                : 'text-slate-800 font-medium'
+                          }`}
                         >
-                          <span>{p.date}</span>
-                          <Calendar className="w-3 h-3 text-slate-400" />
-                        </button>
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-600">{p.supplier || '-'}</td>
-                      <td className="py-2.5 px-3 font-medium text-slate-900">
-                        <span className="inline-flex flex-wrap items-center gap-1.5">
-                          <span>{p.productName}</span>
-                          {p.isOpeningStock && (
-                            <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600 border border-slate-200 whitespace-nowrap">
-                              기초
+                          {group.supplier}
+                        </td>
+                        <td className="py-2.5 px-3 font-medium text-slate-900">
+                          <span className="inline-flex flex-wrap items-center gap-1.5">
+                            <span>{firstName}</span>
+                            {extraSpecies > 0 && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-50 text-blue-700 border border-blue-200 whitespace-nowrap">
+                                외 {extraSpecies}종
+                              </span>
+                            )}
+                            {group.items.length > 1 && extraSpecies === 0 && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600 border border-slate-200 whitespace-nowrap">
+                                {group.items.length}건
+                              </span>
+                            )}
+                            {group.hasOpeningStock && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600 border border-slate-200 whitespace-nowrap">
+                                {group.allOpeningStock ? '기초 제외' : '기초 포함'}
+                              </span>
+                            )}
+                            {group.hasLockerPool && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-pink-50 text-pink-700 border border-pink-200 whitespace-nowrap">
+                                공용
+                              </span>
+                            )}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          <span
+                            className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium border whitespace-nowrap ${
+                              group.hasScan && group.hasManual
+                                ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                : group.hasScan
+                                  ? 'bg-blue-50/70 text-blue-700 border-blue-200/80'
+                                  : 'bg-slate-50 text-slate-600 border-slate-200'
+                            }`}
+                          >
+                            {sourceLabel}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono-num font-semibold text-slate-900 whitespace-nowrap">
+                          {formatNumber(group.totalQty)}개
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono-num text-slate-400 whitespace-nowrap">
+                          -
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono-num text-slate-600 whitespace-nowrap">
+                          {formatKRW(group.totalSupply)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono-num text-slate-500 whitespace-nowrap">
+                          {formatKRW(group.totalVat)}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono-num whitespace-nowrap">
+                          <span
+                            className={`font-bold ${
+                              group.allOpeningStock ? 'text-slate-500' : 'text-rose-700'
+                            }`}
+                          >
+                            {formatKRW(
+                              group.allOpeningStock
+                                ? group.totalAmount
+                                : group.actualSpendAmount
+                            )}
+                          </span>
+                          {!group.allOpeningStock && group.hasOpeningStock && (
+                            <span className="block text-[10px] font-sans text-slate-400">
+                              기초 제외 실지출
                             </span>
                           )}
-                          {p.isLockerPool && (
-                            <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-pink-50 text-pink-700 border border-pink-200 whitespace-nowrap">
-                              공용
-                            </span>
-                          )}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-500">
-                        {p.source === 'invoice-scan' ? '명세서 스캔' : '직접 입력'}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono-num text-slate-700">
-                        {formatNumber(resolved.quantity)}개
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono-num text-slate-700">
-                        <span className="font-medium text-slate-900">
-                          {formatKRW(resolved.unitPrice)}
-                        </span>
-                        <span className="block text-[10px] text-slate-400">
-                          (공급가 {formatKRW(resolved.perUnitSupply)} + VAT{' '}
-                          {formatKRW(resolved.perUnitVat)})
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono-num text-slate-600">
-                        {formatKRW(resolved.supplyAmount)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono-num text-slate-500">
-                        {formatKRW(resolved.vatAmount)}
-                      </td>
-                      <td className="py-2.5 px-4 text-right font-mono-num font-semibold text-rose-700">
-                        {formatKRW(resolved.totalAmount)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1">
+                        </td>
+                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
                           <button
                             type="button"
-                            onClick={() => openEditPurchaseDateModal(p)}
-                            aria-label="사입 날짜 수정"
-                            title="입고 날짜 수정"
-                            className="p-1 text-slate-400 hover:text-blue-600 rounded cursor-pointer"
+                            aria-expanded={isExpanded}
+                            aria-label={isExpanded ? '그룹 접기' : '그룹 펼치기'}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleHistoryGroup(group.key);
+                            }}
+                            className="inline-flex items-center justify-center w-6 h-6 rounded-md text-slate-500 hover:text-blue-700 hover:bg-blue-100/70 transition-colors cursor-pointer"
                           >
-                            <Pencil className="w-3.5 h-3.5" />
+                            {isExpanded ? (
+                              <ChevronDown className="w-4 h-4 text-blue-600" />
+                            ) : (
+                              <ChevronRight className="w-4 h-4" />
+                            )}
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => onDeletePurchase(p.id)}
-                            aria-label="사입 내역 삭제"
-                            title="사입 내역 삭제"
-                            className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+                        </td>
+                      </tr>
+
+                      {/* Expanded Individual Items */}
+                      {isExpanded &&
+                        group.items.map(({ record: p, resolved }) => (
+                          <tr
+                            key={p.id}
+                            className="bg-slate-50/75 hover:bg-slate-100/70 transition-colors"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
+                            <td className="py-2 pl-6 pr-3 font-mono-num text-slate-600 whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() => openEditPurchaseDateModal(p, 'date')}
+                                title="클릭하여 입고 날짜 수정"
+                                className="inline-flex items-center gap-1 hover:text-blue-700 hover:underline underline-offset-2 cursor-pointer whitespace-nowrap"
+                              >
+                                <span className="text-slate-300 font-sans">└</span>
+                                <span>{p.date}</span>
+                                <Calendar className="w-3 h-3 text-slate-400" />
+                              </button>
+                            </td>
+                            <td className="py-2 px-3 text-[11px] text-slate-400 whitespace-nowrap">
+                              {p.supplier || '-'}
+                            </td>
+                            <td className="py-2 px-3 font-medium text-slate-900">
+                              <span className="inline-flex flex-wrap items-center gap-1.5">
+                                <span>{p.productName}</span>
+                                {p.isOpeningStock && (
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600 border border-slate-200 whitespace-nowrap">
+                                    기초
+                                  </span>
+                                )}
+                                {p.isLockerPool && (
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-pink-50 text-pink-700 border border-pink-200 whitespace-nowrap">
+                                    공용
+                                  </span>
+                                )}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 text-slate-500 whitespace-nowrap">
+                              {p.source === 'invoice-scan' ? '명세서 스캔' : '직접 입력'}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono-num text-slate-700 whitespace-nowrap">
+                              {formatNumber(resolved.quantity)}개
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono-num text-slate-700 whitespace-nowrap">
+                              <span className="font-medium text-slate-900">
+                                {formatKRW(resolved.unitPrice)}
+                              </span>
+                              <span className="block text-[10px] text-slate-400">
+                                (공급가 {formatKRW(resolved.perUnitSupply)} + VAT{' '}
+                                {formatKRW(resolved.perUnitVat)})
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono-num text-slate-600 whitespace-nowrap">
+                              {formatKRW(resolved.supplyAmount)}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono-num text-slate-500 whitespace-nowrap">
+                              {formatKRW(resolved.vatAmount)}
+                            </td>
+                            <td
+                              className={`py-2 px-4 text-right font-mono-num font-semibold whitespace-nowrap ${
+                                p.isOpeningStock ? 'text-slate-500' : 'text-rose-700'
+                              }`}
+                            >
+                              {formatKRW(resolved.totalAmount)}
+                            </td>
+                            <td className="py-2 px-3 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditPurchaseDateModal(p, 'name')}
+                                  aria-label="제품명 수정"
+                                  title="제품명 수정"
+                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 bg-white hover:bg-blue-50 border border-blue-200 rounded cursor-pointer whitespace-nowrap"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                  <span>제품명</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditPurchaseDateModal(p, 'date')}
+                                  aria-label="사입 날짜 수정"
+                                  title="입고 날짜 수정"
+                                  className="p-1 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded cursor-pointer"
+                                >
+                                  <Calendar className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onDeletePurchase(p.id)}
+                                  aria-label="사입 내역 삭제"
+                                  title="사입 내역 삭제"
+                                  className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+
+                      {/* Expanded Subtotal Row */}
+                      {isExpanded && (
+                        <tr className="bg-slate-100/90 border-b border-slate-200 text-[11px] font-semibold text-slate-700">
+                          <td colSpan={4} className="py-2 pl-6 pr-3">
+                            {group.date} · {group.supplier} 소계 ({group.items.length}건)
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono-num whitespace-nowrap">
+                            {formatNumber(group.totalQty)}개
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono-num text-slate-400 whitespace-nowrap">
+                            -
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono-num whitespace-nowrap">
+                            {formatKRW(group.totalSupply)}
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono-num text-slate-600 whitespace-nowrap">
+                            {formatKRW(group.totalVat)}
+                          </td>
+                          <td
+                            className={`py-2 px-4 text-right font-mono-num whitespace-nowrap ${
+                              group.allOpeningStock ? 'text-slate-500' : 'text-rose-700'
+                            }`}
+                          >
+                            {formatKRW(
+                              group.allOpeningStock
+                                ? group.totalAmount
+                                : group.actualSpendAmount
+                            )}
+                          </td>
+                          <td className="py-2 px-3" />
+                        </tr>
+                      )}
+                    </React.Fragment>
                   );
                 })
               )}
@@ -3484,10 +3985,12 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     id="edit-purchase-date-title"
                     className="text-sm font-bold text-slate-900"
                   >
-                    사입 내역 입고 날짜 수정
+                    {editFocusField === 'name'
+                      ? '사입 내역 제품명 · 날짜 수정'
+                      : '사입 내역 입고 날짜 · 제품명 수정'}
                   </h3>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    날짜를 변경하면 일별·월별 사입 집계와 정렬 순서가 함께 갱신됩니다.
+                    제품명 또는 입고 날짜를 수정하면 사입 내역과 재고 집계가 즉시 갱신됩니다.
                   </p>
                 </div>
                 <button
@@ -3508,7 +4011,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-2 text-xs">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-slate-900 inline-flex flex-wrap items-center gap-1.5">
-                      <span>{editingDatePurchase.productName}</span>
+                      <span>기존: {editingDatePurchase.productName}</span>
                       {isOpening && (
                         <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-200 text-slate-700 whitespace-nowrap">
                           기초 재고
@@ -3552,9 +4055,57 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   </div>
                   {isOpening && (
                     <p className="text-[11px] text-slate-500 pt-1 border-t border-slate-200">
-                      기초 재고 항목입니다. 날짜를 변경해도 당일/월별 사입 지출액 집계에서는 계속 제외됩니다.
+                      기초 재고 항목입니다. 수정해도 당일/월별 사입 지출액 집계에서는 계속 제외됩니다.
                     </p>
                   )}
+                </div>
+
+                {/* Product name input (with autocomplete) */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <label
+                      htmlFor="edit-purchase-name-input"
+                      className="font-semibold text-slate-700"
+                    >
+                      제품명
+                    </label>
+                    <span className="text-[11px] text-slate-400">자동완성 지원</span>
+                  </div>
+                  <ImeTextInput
+                    value={editProductNameValue}
+                    onChangeValue={(val) => {
+                      setEditProductNameValue(val);
+                      if (editDateError) setEditDateError('');
+                    }}
+                    onSelectSuggestion={(val) => {
+                      setEditProductNameValue(val);
+                      if (editDateError) setEditDateError('');
+                    }}
+                    suggestions={knownProducts}
+                    placeholder="제품명을 입력하세요"
+                    ariaLabel="수정할 제품명"
+                    className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                  {(() => {
+                    const trimmedNext = editProductNameValue.trim();
+                    const isChanged =
+                      trimmedNext !== '' &&
+                      trimmedNext.toLowerCase() !==
+                        editingDatePurchase.productName.trim().toLowerCase();
+                    if (!isChanged) return null;
+                    const matchedExisting = products.find(
+                      (item) =>
+                        item.productName.trim().toLowerCase() === trimmedNext.toLowerCase()
+                    );
+                    if (!matchedExisting) return null;
+                    return (
+                      <p className="text-[11px] font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-lg px-2.5 py-1.5">
+                        기존 &apos;{matchedExisting.productName}&apos; 재고/단가와 연동됩니다. (현재 보관{' '}
+                        {formatNumber(matchedExisting.warehouseQty)}개 · 실단가{' '}
+                        {formatKRW(matchedExisting.latestUnitPrice)})
+                      </p>
+                    );
+                  })()}
                 </div>
 
                 {/* Date input */}
@@ -3564,7 +4115,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       htmlFor="edit-purchase-date-input"
                       className="font-semibold text-slate-700"
                     >
-                      변경할 입고 날짜 (YYYY-MM-DD)
+                      입고 날짜 (YYYY-MM-DD)
                     </label>
                     <span className="text-[11px] text-slate-500 font-mono-num">
                       기존: {editingDatePurchase.date}
@@ -3573,6 +4124,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   <input
                     id="edit-purchase-date-input"
                     type="date"
+                    autoFocus={editFocusField === 'date'}
                     value={editDateValue}
                     onChange={(e) => {
                       setEditDateValue(e.target.value);
@@ -3607,7 +4159,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   type="submit"
                   className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
                 >
-                  날짜 저장
+                  수정 저장
                 </button>
               </div>
             </form>
