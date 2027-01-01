@@ -23,10 +23,12 @@ import type {
 import {
   computeBranchSlotStockMap,
   computeInventorySummaries,
+  formatKRW,
   formatMachineLabel,
   formatNumber,
   getAllStores,
   getKnownProductNames,
+  getPreviousDateStr,
   getSlotStockFromLogs,
   getTodayStr,
   getWeekdayKo,
@@ -427,7 +429,7 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
     }, [state.machines, activeBranch.dailyRecords, branchSlotStockMap, todayStr, warehouseMap]);
 
   // UI states
-  const [filter, setFilter] = useState<MachineFilter>(() => (lowCount > 0 ? 'low' : 'active'));
+  const [filter, setFilter] = useState<MachineFilter>('active');
   const [selectedMachineId, setSelectedMachineId] = useState<number>(
     () => state.machines.find((m) => m.active)?.id ?? state.machines[0]?.id ?? 1
   );
@@ -479,6 +481,24 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
     state.machines.find((m) => m.id === selectedMachineId) ??
     filteredMachines[0] ??
     state.machines[0];
+
+  const prevDateStr = useMemo(() => getPreviousDateStr(todayStr), [todayStr]);
+  const selectedMachinePrevRevenue = useMemo(() => {
+    if (!selectedMachine) {
+      return { revenue: 0, hasRevenue: false };
+    }
+    const prevRecord = activeBranch?.dailyRecords?.[prevDateStr];
+    const rawRev = prevRecord?.machineRevenues?.[selectedMachine.id];
+    const hasRevKey =
+      prevRecord?.machineRevenues != null &&
+      Object.prototype.hasOwnProperty.call(prevRecord.machineRevenues, selectedMachine.id);
+    const revNum = Number(rawRev) || 0;
+    const hasRevenue = hasRevKey && Number.isFinite(Number(rawRev)) && revNum > 0;
+    return {
+      revenue: hasRevenue ? Math.round(revNum) : 0,
+      hasRevenue,
+    };
+  }, [activeBranch?.dailyRecords, prevDateStr, selectedMachine]);
 
   const settingsMachine =
     state.machines.find((m) => m.id === settingsMachineId) ?? selectedMachine;
@@ -1516,6 +1536,12 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
             {(
               [
                 {
+                  id: 'active' as const,
+                  label: `사용 중 (${activeCount})`,
+                  activeClass: 'bg-white text-slate-900 shadow-xs font-bold',
+                  idleClass: 'text-slate-600 hover:text-slate-900',
+                },
+                {
                   id: 'low' as const,
                   label: `보충 필요 (${lowCount})`,
                   activeClass: 'bg-amber-500 text-white shadow-xs font-bold',
@@ -1523,12 +1549,6 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
                     lowCount > 0
                       ? 'text-amber-900 font-semibold hover:bg-white/60'
                       : 'text-slate-600 hover:text-slate-900',
-                },
-                {
-                  id: 'active' as const,
-                  label: `사용 중 (${activeCount})`,
-                  activeClass: 'bg-white text-slate-900 shadow-xs font-bold',
-                  idleClass: 'text-slate-600 hover:text-slate-900',
                 },
                 {
                   id: 'all' as const,
@@ -1660,9 +1680,9 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
           >
             {/* Sticky Cabinet Header with [◀ 이전 기계] [다음 기계 ▶] */}
             <div
-              className={`sticky top-0 z-10 px-4 py-3 flex items-center justify-between gap-2 ${frameStyle.headerBg}`}
+              className={`sticky top-0 z-10 px-4 py-3 flex flex-wrap items-center justify-between gap-2 ${frameStyle.headerBg}`}
             >
-              <div className="flex items-center gap-2 min-w-0">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
                 <span
                   className={`px-2.5 py-1 rounded-lg text-xs font-extrabold whitespace-nowrap shrink-0 ${frameStyle.badge}`}
                 >
@@ -1673,6 +1693,23 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
                     총 잔여 {formatNumber(selectedOverview?.totalQty ?? 0)}개
                   </span>
                 )}
+                <span
+                  title={`전일(${prevDateStr}) 기준 · 동일 매장 매출`}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium font-mono-num tabular-nums text-slate-700 bg-white/90 border border-slate-200/90 rounded-lg whitespace-nowrap"
+                >
+                  <span>전일 매출</span>
+                  <strong
+                    className={
+                      selectedMachinePrevRevenue.hasRevenue
+                        ? 'text-slate-900 font-semibold'
+                        : 'text-slate-400 font-normal'
+                    }
+                  >
+                    {selectedMachinePrevRevenue.hasRevenue
+                      ? formatKRW(selectedMachinePrevRevenue.revenue)
+                      : '-'}
+                  </strong>
+                </span>
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
