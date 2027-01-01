@@ -2798,24 +2798,115 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                 : 'xl:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden'
           }`}
         >
+          {/* Shared Excel file input for both PC toolbar and mobile toolbar */}
+          <input
+            ref={revenueExcelInputRef}
+            type="file"
+            accept=".xlsx,.xls,.csv"
+            className="hidden"
+            onChange={async (e) => {
+              const file = e.target.files?.[0];
+              e.target.value = '';
+              if (!file) return;
+              setRevenueImportError(null);
+              setRevenueImportLoading(true);
+              try {
+                const parsed = await parseTerminalRevenueExcel(file, {
+                  targetDateStr: dateStr,
+                  currentStoreName: activeBranch.name || state.storeName,
+                  machines: state.machines,
+                  existingRevenues: machineRevenues,
+                });
+                setRevenueImportPreview(parsed);
+              } catch (err) {
+                setRevenueImportError(
+                  err instanceof Error
+                    ? err.message
+                    : '매출 엑셀 파일을 읽는 중 오류가 발생했습니다.'
+                );
+              } finally {
+                setRevenueImportLoading(false);
+              }
+            }}
+          />
+
           {isMobileFieldUI ? (
             <div className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2 px-1">
-                <span className="text-xs font-semibold text-slate-700">
-                  기계 선택 ({activeMachines.length}대)
-                </span>
-                <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={showInactive}
-                    onChange={(e) => setShowInactive(e.target.checked)}
-                    className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
-                  />
-                  <span>미사용 포함</span>
-                </label>
+              {/* Compact 1~2 line mobile toolbar */}
+              <div className="bg-white border border-slate-200 rounded-xl px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-3">
+                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer select-none whitespace-nowrap">
+                    <input
+                      type="checkbox"
+                      checked={showInactive}
+                      onChange={(e) => setShowInactive(e.target.checked)}
+                      className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                    />
+                    <span>미사용 포함</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer select-none whitespace-nowrap">
+                    <input
+                      type="checkbox"
+                      checked={showMonthlyCumulative}
+                      onChange={(e) => setShowMonthlyCumulative(e.target.checked)}
+                      className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                    />
+                    <span>월 누적</span>
+                  </label>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={revenueImportLoading}
+                    onClick={() => {
+                      setRevenueImportError(null);
+                      revenueExcelInputRef.current?.click();
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>{revenueImportLoading ? '읽는 중...' : '엑셀'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmResetOpen(true)}
+                    aria-label="당일 투입 원가 매출액 초기화"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 hover:bg-rose-100 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>리셋</span>
+                  </button>
+                </div>
               </div>
+
+              {revenueImportError && (
+                <div className="px-3 py-2 rounded-xl bg-rose-50 border border-rose-200 flex items-center justify-between gap-2 text-xs text-rose-700">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-rose-600" />
+                    <span className="truncate">{revenueImportError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setRevenueImportError(null)}
+                    aria-label="오류 안내 닫기"
+                    className="p-0.5 text-rose-500 hover:text-rose-700 cursor-pointer shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {/* Mobile 2-line compact revenue cards (no horizontal scroll) */}
               <div className="space-y-2">
                 {activeMachines.map((machine) => {
+                  const rev = machineRevenues[machine.id] ?? 0;
+                  const fullSup = supplyByMachine.get(machine.id) ?? {
+                    replenishQty: 0,
+                    replenishAmount: 0,
+                    initialQty: 0,
+                    initialAmount: 0,
+                  };
                   const sup = activeCycleByMachine.get(machine.id) ?? {
                     replenishQty: 0,
                     replenishAmount: 0,
@@ -2823,174 +2914,209 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                     initialAmount: 0,
                     dispenseQty: 0,
                   };
+                  const machineDispensedQty = sup.dispenseQty;
+                  const fullMachineDispensedQty = fullDispensedByMachine.get(machine.id) ?? 0;
+                  const profit = rev - fullSup.replenishAmount;
+                  const marginPct = rev > 0 ? (profit / rev) * 100 : null;
+                  const marginToneClass =
+                    marginPct === null
+                      ? 'text-slate-400'
+                      : marginPct >= 70
+                        ? 'text-emerald-700'
+                        : marginPct >= 50
+                          ? 'text-slate-700'
+                          : marginPct >= 0
+                            ? 'text-amber-700'
+                            : 'text-rose-700';
+                  const hasActivity =
+                    rev !== 0 ||
+                    fullSup.replenishAmount !== 0 ||
+                    fullSup.replenishQty !== 0 ||
+                    fullMachineDispensedQty !== 0 ||
+                    sup.initialQty !== 0;
                   const badges = machineBadgesById.get(machine.id) ?? {
                     isSettled: false,
                     needsReplenish: false,
                   };
-                  const stockOv = machineStockOverviewById.get(machine.id) ?? {
-                    totalStock: 0,
-                    totalPar: 0,
-                    filledSlots: 0,
-                    totalSlots: machine.slots.length,
-                  };
                   const isSelected = selectedMachine?.id === machine.id;
-                  const typePillClass =
-                    machine.type === 'locker'
-                      ? 'bg-pink-50 text-pink-700 border-pink-200'
-                      : machine.type === 'quad'
-                        ? 'bg-teal-50 text-teal-700 border-teal-200'
-                        : machine.type === 'single'
-                          ? 'bg-sky-50 text-sky-700 border-sky-200'
-                          : 'bg-indigo-50 text-indigo-700 border-indigo-200';
-                  const stockLabel =
-                    machine.type === 'locker'
-                      ? `${stockOv.filledSlots} / ${stockOv.totalSlots}칸`
-                      : stockOv.filledSlots === 0
-                        ? '빈 칸'
-                        : stockOv.totalPar > 0
-                          ? `${formatNumber(stockOv.totalStock)} / ${formatNumber(stockOv.totalPar)}개`
-                          : `${formatNumber(stockOv.totalStock)}개`;
+                  const mMonth = monthMachineStats.get(machine.id) ?? {
+                    revenue: 0,
+                    replenishAmount: 0,
+                    initialAmount: 0,
+                    inputCost: 0,
+                    profit: 0,
+                    marginPct: 0,
+                  };
 
                   return (
-                    <button
+                    <div
                       key={machine.id}
-                      type="button"
                       onClick={() => {
                         handleMachineSelectChange(machine.id);
                         setMobileSheetOpen(true);
                       }}
-                      className={`w-full text-left rounded-xl p-3.5 transition-all cursor-pointer border-2 active:scale-[0.99] ${
-                        badges.needsReplenish
-                          ? 'bg-amber-50/45 border-amber-300 shadow-xs'
+                      className={`rounded-xl border px-3 py-2.5 space-y-2 transition-colors cursor-pointer ${
+                        !machine.active
+                          ? 'bg-slate-200/80 border-slate-300 opacity-60'
                           : isSelected
-                            ? 'bg-blue-50/60 border-blue-400 shadow-xs'
+                            ? 'bg-blue-50/70 border-blue-400'
                             : 'bg-white border-slate-200 hover:border-slate-300'
-                      } ${!machine.active ? 'opacity-55' : ''}`}
+                      }`}
                     >
+                      {/* Row 1: 기계 번호 + 완료 체크(✓) + 유형 드롭다운 / 보충 +N · 배출 N (0 생략) */}
                       <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="text-base font-extrabold text-slate-900 truncate">
-                            {formatMachineLabel(machine)}
-                          </span>
+                        <div className="flex items-center gap-1.5 min-w-0">
                           <span
-                            className={`px-1.5 py-0.5 text-[10px] font-bold rounded border whitespace-nowrap shrink-0 ${typePillClass}`}
+                            className={`px-2 py-0.5 rounded-md text-xs font-bold whitespace-nowrap shrink-0 ${
+                              isSelected && machine.active
+                                ? 'bg-blue-600 text-white'
+                                : 'bg-slate-100 text-slate-900'
+                            }`}
                           >
-                            {DAILY_MACHINE_TYPE_LABELS[machine.type]}
+                            {formatMachineLabel(machine)}
                           </span>
                           {badges.isSettled && (
                             <span
                               aria-label="정산 완료"
-                              className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500 text-white shrink-0"
+                              className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-100 text-emerald-700 shrink-0"
                             >
                               <Check className="w-2.5 h-2.5 stroke-[3]" />
                             </span>
                           )}
                           {badges.needsReplenish && (
-                            <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-amber-500 text-white whitespace-nowrap shrink-0">
-                              보충필요
+                            <span
+                              aria-label="보충 필요"
+                              className="w-2 h-2 rounded-full bg-amber-500 ring-2 ring-amber-100 shrink-0"
+                            />
+                          )}
+                          <select
+                            value={machine.type}
+                            aria-label={`${formatMachineLabel(machine)} 유형 선택`}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => {
+                              const nextType = e.target.value as MachineType;
+                              onChangeMachineType(machine.id, nextType);
+                              setSelectedMachineId(machine.id);
+                            }}
+                            className="px-1.5 py-0.5 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 cursor-pointer"
+                          >
+                            {DAILY_MACHINE_TYPE_OPTIONS.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="flex items-center gap-2 text-[11px] font-mono-num shrink-0">
+                          {sup.replenishQty !== 0 && (
+                            <span
+                              className={
+                                sup.replenishQty > 0
+                                  ? 'text-amber-700 font-semibold'
+                                  : 'text-emerald-700 font-semibold'
+                              }
+                            >
+                              보충 {sup.replenishQty > 0 ? `+${formatNumber(sup.replenishQty)}` : formatNumber(sup.replenishQty)}
                             </span>
                           )}
+                          {machineDispensedQty > 0 && (
+                            <span className="text-rose-700 font-semibold">
+                              배출 {formatNumber(machineDispensedQty)}
+                            </span>
+                          )}
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
                         </div>
-                        <span
-                          className={`text-sm font-extrabold font-mono-num shrink-0 ${
-                            badges.needsReplenish
-                              ? 'text-amber-700'
-                              : stockOv.filledSlots === 0
-                                ? 'text-slate-400'
-                                : 'text-emerald-700'
-                          }`}
+                      </div>
+
+                      {/* Row 2: 매출액 입력칸 / 수익률(%) + 일 수익금 */}
+                      <div className="flex items-center justify-between gap-2.5">
+                        <div
+                          className="flex items-center gap-1.5 shrink-0"
+                          onClick={(e) => e.stopPropagation()}
                         >
-                          {stockLabel}
-                        </span>
-                      </div>
-                      <div className="mt-1.5 flex items-center justify-between text-xs font-mono-num text-slate-500">
-                        <div className="flex items-center gap-2.5">
-                          <span className={sup.dispenseQty > 0 ? 'text-rose-700 font-semibold' : ''}>
-                            배출 {sup.dispenseQty > 0 ? `-${formatNumber(sup.dispenseQty)}` : '0'}
-                          </span>
-                          <span className={sup.replenishQty > 0 ? 'text-amber-700 font-semibold' : ''}>
-                            보충 {sup.replenishQty > 0 ? `+${formatNumber(sup.replenishQty)}` : '0'}
-                          </span>
-                          {sup.initialQty > 0 && (
-                            <span className="text-blue-700 font-semibold">
-                              초기 +{formatNumber(sup.initialQty)}
-                            </span>
-                          )}
+                          <input
+                            type="number"
+                            inputMode="numeric"
+                            min={0}
+                            step={1000}
+                            value={rev === 0 ? '' : rev}
+                            placeholder="매출액"
+                            aria-label={`${formatMachineLabel(machine)} 매출액`}
+                            onChange={(e) => {
+                              const val = Math.max(0, Math.round(Number(e.target.value) || 0));
+                              onUpdateMachineRevenue(dateStr, machine.id, val);
+                            }}
+                            className="w-28 px-2.5 py-2 text-right font-mono-num text-sm font-semibold bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-transparent"
+                          />
+                          <span className="text-[11px] text-slate-500">원</span>
                         </div>
-                        <ChevronRight className="w-4 h-4 text-slate-400" />
+
+                        <div className="flex items-baseline justify-end gap-2.5 font-mono-num min-w-0">
+                          <span className={`text-xs font-semibold whitespace-nowrap ${marginToneClass}`}>
+                            {marginPct !== null ? `${marginPct.toFixed(1)}%` : '-'}
+                          </span>
+                          <span
+                            className={`text-sm font-bold whitespace-nowrap ${
+                              !hasActivity
+                                ? 'text-slate-300'
+                                : profit >= 0
+                                  ? 'text-emerald-700'
+                                  : 'text-rose-700'
+                            }`}
+                          >
+                            {!hasActivity ? '-' : formatKRW(profit)}
+                          </span>
+                        </div>
                       </div>
-                    </button>
+
+                      {showMonthlyCumulative && (
+                        <div className="pt-1 border-t border-slate-200/70 flex items-center justify-between text-[10px] font-mono-num text-slate-500">
+                          <span>월 매출 {formatKRW(mMonth.revenue)}</span>
+                          <span>월 수익 {formatKRW(mMonth.profit)}</span>
+                        </div>
+                      )}
+                    </div>
                   );
                 })}
               </div>
             </div>
           ) : (
             <>
-          <div className={`${isTabletFieldSplit ? 'px-3.5 py-3' : 'px-5 py-4'} border-b border-slate-200 flex flex-wrap items-center justify-between gap-2.5`}>
+          <div className={`${isTabletFieldSplit ? 'px-3.5 py-3' : 'px-5 py-3.5'} border-b border-slate-200 flex flex-wrap items-center justify-between gap-2.5`}>
             <div>
               <h2 className={`${isTabletFieldSplit ? 'text-sm' : 'text-base'} font-semibold text-slate-900`}>
                 {isTabletFieldSplit ? `기계 목록 (${activeMachines.length}대)` : '기계별 매출 직접 입력'}
               </h2>
               {!isTabletFieldSplit && (
-                <p className="text-xs text-slate-500 mt-0.5">
-                  기계 번호를 클릭하면 우측 투입 대상이 전환됩니다 · 입력값은 별도 저장 없이 즉시 자동 저장됩니다.
+                <p className="hidden lg:block text-xs text-slate-500 mt-0.5">
+                  기계 번호 클릭 시 우측 대상 전환 · 입력값 자동 저장
                 </p>
               )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer select-none">
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer select-none whitespace-nowrap">
                 <input
                   type="checkbox"
                   checked={showInactive}
                   onChange={(e) => setShowInactive(e.target.checked)}
                   className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
                 />
-                <span>미사용 기계 포함</span>
+                <span>미사용 포함</span>
               </label>
 
               {!isTabletFieldSplit && (
               <>
-              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer select-none">
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer select-none whitespace-nowrap">
                 <input
                   type="checkbox"
                   checked={showMonthlyCumulative}
                   onChange={(e) => setShowMonthlyCumulative(e.target.checked)}
                   className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
                 />
-                <span>월 누적 표시</span>
+                <span>월 누적</span>
               </label>
-
-              <input
-                ref={revenueExcelInputRef}
-                type="file"
-                accept=".xlsx,.xls,.csv"
-                className="hidden"
-                onChange={async (e) => {
-                  const file = e.target.files?.[0];
-                  e.target.value = '';
-                  if (!file) return;
-                  setRevenueImportError(null);
-                  setRevenueImportLoading(true);
-                  try {
-                    const parsed = await parseTerminalRevenueExcel(file, {
-                      targetDateStr: dateStr,
-                      currentStoreName: activeBranch.name || state.storeName,
-                      machines: state.machines,
-                      existingRevenues: machineRevenues,
-                    });
-                    setRevenueImportPreview(parsed);
-                  } catch (err) {
-                    setRevenueImportError(
-                      err instanceof Error
-                        ? err.message
-                        : '매출 엑셀 파일을 읽는 중 오류가 발생했습니다.'
-                    );
-                  } finally {
-                    setRevenueImportLoading(false);
-                  }
-                }}
-              />
 
               <button
                 type="button"
@@ -2999,17 +3125,17 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                   setRevenueImportError(null);
                   revenueExcelInputRef.current?.click();
                 }}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
               >
                 <FileSpreadsheet className="w-3.5 h-3.5" />
-                <span>{revenueImportLoading ? '불러오는 중...' : '매출 엑셀 불러오기'}</span>
+                <span>{revenueImportLoading ? '불러오는 중...' : '엑셀'}</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setConfirmResetOpen(true)}
                 aria-label="당일 투입 원가 매출액 초기화"
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 hover:bg-rose-100 rounded-lg transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 hover:bg-rose-100 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 <span>리셋</span>
@@ -3040,16 +3166,17 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
             <table className="w-full text-sm">
               <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-500">
                 <tr>
-                  <th className={`py-2.5 ${isTabletFieldSplit ? 'px-3' : 'px-4'} text-left font-medium`}>기계</th>
-                  <th className="py-2.5 px-2 text-left font-medium">유형</th>
+                  <th className={`py-2.5 ${isTabletFieldSplit ? 'px-3' : 'px-3.5'} text-left font-medium whitespace-nowrap`}>기계</th>
+                  <th className="py-2.5 px-2 text-left font-medium whitespace-nowrap">유형</th>
                   <th className="py-2.5 px-2 text-right font-medium whitespace-nowrap">
-                    {isTabletFieldSplit ? '보충/배출' : '보충수량'}
+                    {isTabletFieldSplit ? '보충/배출' : '보충'}
                   </th>
                   {!isTabletFieldSplit && (
                     <>
-                      <th className="py-2.5 px-3 text-right font-medium">배출수량</th>
-                      <th className="py-2.5 px-3 text-right font-medium">매출액 입력 (원)</th>
-                      <th className="py-2.5 px-4 text-right font-medium">일 수익금</th>
+                      <th className="py-2.5 px-2 text-right font-medium whitespace-nowrap">배출</th>
+                      <th className="py-2.5 px-2.5 text-right font-medium whitespace-nowrap">매출액</th>
+                      <th className="py-2.5 px-2 text-right font-medium whitespace-nowrap">수익률</th>
+                      <th className="py-2.5 px-3.5 text-right font-medium whitespace-nowrap">일 수익금</th>
                     </>
                   )}
                   {isTabletFieldSplit && (
@@ -3076,6 +3203,17 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                   const machineDispensedQty = sup.dispenseQty;
                   const fullMachineDispensedQty = fullDispensedByMachine.get(machine.id) ?? 0;
                   const profit = rev - fullSup.replenishAmount;
+                  const marginPct = rev > 0 ? (profit / rev) * 100 : null;
+                  const marginToneClass =
+                    marginPct === null
+                      ? 'text-slate-400'
+                      : marginPct >= 70
+                        ? 'text-emerald-700'
+                        : marginPct >= 50
+                          ? 'text-slate-700'
+                          : marginPct >= 0
+                            ? 'text-amber-700'
+                            : 'text-rose-700';
                   const isSelected = selectedMachine?.id === machine.id;
                   const hasActivity =
                     rev !== 0 ||
@@ -3102,13 +3240,15 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                       key={machine.id}
                       onClick={() => handleMachineSelectChange(machine.id)}
                       className={`cursor-pointer transition-colors ${
-                        isSelected
-                          ? 'bg-blue-50/70 hover:bg-blue-50'
-                          : 'hover:bg-slate-50/70'
-                      } ${!machine.active ? 'opacity-55' : ''}`}
+                        !machine.active
+                          ? 'bg-slate-200/80 hover:bg-slate-200 opacity-60'
+                          : isSelected
+                            ? 'bg-blue-50/70 hover:bg-blue-50'
+                            : 'bg-white hover:bg-slate-50/70'
+                      }`}
                     >
-                      <td className="py-2.5 px-4 whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5 -ml-2">
+                      <td className={`py-2.5 ${isTabletFieldSplit ? 'px-3' : 'px-3.5'} whitespace-nowrap`}>
+                        <div className="inline-flex items-center gap-1.5 -ml-1.5">
                           <button
                             type="button"
                             onClick={(e) => {
@@ -3142,9 +3282,9 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                           )}
                         </div>
                       </td>
-                      <td className="py-2 px-3 text-xs text-slate-600 whitespace-nowrap">
+                      <td className="py-2 px-2 text-xs text-slate-600 whitespace-nowrap">
                         <div
-                          className="inline-flex items-center gap-1.5"
+                          className="inline-flex items-center"
                           onClick={(e) => e.stopPropagation()}
                         >
                           <select
@@ -3163,9 +3303,6 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                               </option>
                             ))}
                           </select>
-                          <span className={machine.active ? 'text-slate-500' : 'text-slate-400'}>
-                            · {machine.active ? '사용' : '미사용'}
-                          </span>
                         </div>
                       </td>
                       <td className="py-2.5 px-2 text-right font-mono-num text-xs whitespace-nowrap">
@@ -3190,12 +3327,12 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                               }
                             >
                               {sup.replenishQty !== 0
-                                ? `${sup.replenishQty > 0 ? '+' : ''}${formatNumber(sup.replenishQty)}개`
+                                ? `${sup.replenishQty > 0 ? '+' : ''}${formatNumber(sup.replenishQty)}`
                                 : '-'}
                             </span>
                             {sup.initialQty > 0 && (
                               <span className="block text-[10px] text-blue-600">
-                                초기 {formatNumber(sup.initialQty)}개
+                                초기 {formatNumber(sup.initialQty)}
                               </span>
                             )}
                           </>
@@ -3217,7 +3354,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                         </td>
                       ) : (
                       <>
-                      <td className="py-2.5 px-3 text-right font-mono-num text-xs whitespace-nowrap">
+                      <td className="py-2.5 px-2 text-right font-mono-num text-xs whitespace-nowrap">
                         <span
                           className={
                             machineDispensedQty > 0
@@ -3225,10 +3362,10 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                               : 'text-slate-400'
                           }
                         >
-                          {machineDispensedQty > 0 ? `${formatNumber(machineDispensedQty)}개` : '-'}
+                          {machineDispensedQty > 0 ? formatNumber(machineDispensedQty) : '-'}
                         </span>
                       </td>
-                      <td className="py-2 px-3 text-right align-top">
+                      <td className="py-2 px-2.5 text-right align-top">
                         <input
                           type="number"
                           inputMode="numeric"
@@ -3236,12 +3373,13 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                           step={1000}
                           value={rev === 0 ? '' : rev}
                           placeholder="0"
+                          aria-label={`${formatMachineLabel(machine)} 매출액`}
                           onClick={(e) => e.stopPropagation()}
                           onChange={(e) => {
                             const val = Math.max(0, Math.round(Number(e.target.value) || 0));
                             onUpdateMachineRevenue(dateStr, machine.id, val);
                           }}
-                          className="w-28 sm:w-32 px-2.5 py-1.5 text-right font-mono-num text-sm bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-transparent"
+                          className="w-24 sm:w-28 px-2 py-1.5 text-right font-mono-num text-sm bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-transparent"
                         />
                         {showMonthlyCumulative && (
                           <span
@@ -3253,7 +3391,14 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                         )}
                       </td>
                       <td
-                        className={`py-2.5 px-4 text-right font-mono-num text-xs font-semibold whitespace-nowrap align-top ${
+                        className={`py-2.5 px-2 text-right font-mono-num text-xs font-semibold whitespace-nowrap align-top ${marginToneClass}`}
+                      >
+                        <span className="block leading-[30px]">
+                          {marginPct !== null ? `${marginPct.toFixed(1)}%` : '-'}
+                        </span>
+                      </td>
+                      <td
+                        className={`py-2.5 px-3.5 text-right font-mono-num text-xs font-semibold whitespace-nowrap align-top ${
                           !hasActivity
                             ? 'text-slate-300'
                             : profit >= 0
@@ -3279,49 +3424,66 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                   );
                 })}
               </tbody>
-              {!isTabletFieldSplit && (
-              <tfoot className="bg-slate-50 border-t border-slate-200 text-xs font-semibold">
-                <tr>
-                  <td colSpan={2} className="py-3 px-4 text-slate-700">
-                    합계 ({activeMachines.length}대)
-                  </td>
-                  <td className="py-3 px-3 text-right font-mono-num text-amber-700 whitespace-nowrap">
-                    {summary.supplyCount > 0 ? `+${formatNumber(summary.supplyCount)}개` : `${formatNumber(summary.supplyCount)}개`}
-                    {summary.initialCount > 0 && (
-                      <span className="block text-[10px] font-normal text-blue-600">
-                        초기 {formatNumber(summary.initialCount)}개
-                      </span>
-                    )}
-                  </td>
-                  <td className="py-3 px-3 text-right font-mono-num text-rose-700 whitespace-nowrap">
-                    {formatNumber(summary.dispenseCount)}개
-                  </td>
-                  <td className="py-3 px-3 text-right font-mono-num text-slate-900 whitespace-nowrap">
-                    <span className="block">{formatKRW(summary.revenue)}</span>
-                    {showMonthlyCumulative && (
-                      <span className="block text-[10px] font-normal text-slate-400 mt-0.5">
-                        월 {formatKRW(monthActiveTotals.revenue)}
-                      </span>
-                    )}
-                  </td>
-                  <td
-                    className={`py-3 px-4 text-right font-mono-num whitespace-nowrap ${
-                      summary.profit >= 0 ? 'text-emerald-700' : 'text-rose-700'
-                    }`}
-                  >
-                    <span className="block">{formatKRW(summary.profit)}</span>
-                    {showMonthlyCumulative && (
-                      <span
-                        title={`${currentMonthLabel} 누적 수익금 (매출 ${formatKRW(monthActiveTotals.revenue)} - 투입금 ${formatKRW(monthActiveTotals.inputCost)})`}
-                        className="block text-[10px] font-normal text-slate-400 mt-0.5"
-                      >
-                        월 {formatKRW(monthActiveTotals.profit)}
-                      </span>
-                    )}
-                  </td>
-                </tr>
-              </tfoot>
-              )}
+              {!isTabletFieldSplit && (() => {
+                const totalMarginPct =
+                  summary.revenue > 0 ? (summary.profit / summary.revenue) * 100 : null;
+                const totalMarginTone =
+                  totalMarginPct === null
+                    ? 'text-slate-400'
+                    : totalMarginPct >= 70
+                      ? 'text-emerald-700'
+                      : totalMarginPct >= 50
+                        ? 'text-slate-700'
+                        : totalMarginPct >= 0
+                          ? 'text-amber-700'
+                          : 'text-rose-700';
+                return (
+                <tfoot className="bg-slate-50 border-t border-slate-200 text-xs font-semibold">
+                  <tr>
+                    <td colSpan={2} className="py-3 px-3.5 text-slate-700 whitespace-nowrap">
+                      합계 ({activeMachines.length}대)
+                    </td>
+                    <td className="py-3 px-2 text-right font-mono-num text-amber-700 whitespace-nowrap">
+                      {summary.supplyCount > 0 ? `+${formatNumber(summary.supplyCount)}` : formatNumber(summary.supplyCount)}
+                      {summary.initialCount > 0 && (
+                        <span className="block text-[10px] font-normal text-blue-600">
+                          초기 {formatNumber(summary.initialCount)}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-3 px-2 text-right font-mono-num text-rose-700 whitespace-nowrap">
+                      {formatNumber(summary.dispenseCount)}
+                    </td>
+                    <td className="py-3 px-2.5 text-right font-mono-num text-slate-900 whitespace-nowrap">
+                      <span className="block">{formatKRW(summary.revenue)}</span>
+                      {showMonthlyCumulative && (
+                        <span className="block text-[10px] font-normal text-slate-400 mt-0.5">
+                          월 {formatKRW(monthActiveTotals.revenue)}
+                        </span>
+                      )}
+                    </td>
+                    <td className={`py-3 px-2 text-right font-mono-num whitespace-nowrap ${totalMarginTone}`}>
+                      {totalMarginPct !== null ? `${totalMarginPct.toFixed(1)}%` : '-'}
+                    </td>
+                    <td
+                      className={`py-3 px-3.5 text-right font-mono-num whitespace-nowrap ${
+                        summary.profit >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                      }`}
+                    >
+                      <span className="block">{formatKRW(summary.profit)}</span>
+                      {showMonthlyCumulative && (
+                        <span
+                          title={`${currentMonthLabel} 누적 수익금 (매출 ${formatKRW(monthActiveTotals.revenue)} - 투입금 ${formatKRW(monthActiveTotals.inputCost)})`}
+                          className="block text-[10px] font-normal text-slate-400 mt-0.5"
+                        >
+                          월 {formatKRW(monthActiveTotals.profit)}
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                </tfoot>
+                );
+              })()}
             </table>
           </div>
           </>
