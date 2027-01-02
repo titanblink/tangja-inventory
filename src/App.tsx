@@ -52,8 +52,10 @@ import type {
 } from './types';
 import {
   AUDIT_LOG_MEMO_PREFIX,
-  LOCKER_DISPENSE_EMPTY_MEMO,
+  LOCKER_DISPENSE_EMPTY_MEMOS,
+  LOCKER_RECALL_MEMOS,
   SUPPLY_SLOT_MEMOS,
+  type SupplyTimeSlot,
   computeBranchSlotStockMap,
   computeInventorySummaries,
   getAllStores,
@@ -2275,7 +2277,8 @@ export default function App() {
     dateStr: string,
     machineId: number,
     slotIndex: number,
-    recallQty: number
+    recallQty: number,
+    memoOverride?: string
   ) => {
     const storeId = activeStoreIdRef.current;
     const cleanRecallQty = Math.max(0, Math.round(Number(recallQty) || 0));
@@ -2342,7 +2345,7 @@ export default function App() {
             unitPrice: oldUnitPrice,
             totalAmount: cleanRecallQty * oldUnitPrice,
             type: 'recall',
-            memo: '새제품 교체 창고 회수',
+            memo: memoOverride || '새제품 교체 창고 회수',
             createdAt: Date.now(),
           };
           updatedRecord = {
@@ -2420,7 +2423,8 @@ export default function App() {
   const handleLockerDispenseSlot = (
     dateStr: string,
     machineId: number,
-    slotIndex: number
+    slotIndex: number,
+    timeSlot: SupplyTimeSlot = 'morning'
   ): { ok: boolean; error?: string; remaining?: number; productName?: string } => {
     const storeId = activeStoreIdRef.current;
     let updatedMachine: MachineConfig | null = null;
@@ -2481,8 +2485,8 @@ export default function App() {
           type: 'dispense',
           memo:
             remainingAfter <= 0
-              ? LOCKER_DISPENSE_EMPTY_MEMO
-              : '관물대 배출 (잔여 있음)',
+              ? LOCKER_DISPENSE_EMPTY_MEMOS[timeSlot]
+              : `${LOCKER_DISPENSE_EMPTY_MEMOS[timeSlot]} (잔여 있음)`,
           createdAt: getNextSlotLogTimestamp(existingRecord.supplyLogs),
         };
         updatedRecord = {
@@ -2593,10 +2597,11 @@ export default function App() {
     dateStr: string,
     machineId: number,
     slotIndex: number,
-    payload: { productName: string; slotAlias?: string }
+    payload: { productName: string; slotAlias?: string; timeSlot?: SupplyTimeSlot }
   ): { ok: boolean; error?: string; productName?: string } => {
     const cleanName = normalizeProductName(payload.productName || '');
     const cleanAlias = (payload.slotAlias || '').trim();
+    const timeSlot: SupplyTimeSlot = payload.timeSlot ?? 'morning';
     if (!cleanName) {
       return { ok: false, error: '제품명을 입력해주세요.' };
     }
@@ -2633,7 +2638,7 @@ export default function App() {
           unitPrice,
           totalAmount: unitPrice,
           type: 'supply',
-          memo: '관물대 보충',
+          memo: SUPPLY_SLOT_MEMOS[timeSlot],
           createdAt: getNextSlotLogTimestamp(existingRecord.supplyLogs),
         };
         updatedRecord = {
@@ -2702,10 +2707,11 @@ export default function App() {
     dateStr: string,
     machineId: number,
     slotIndex: number,
-    payload: { newProductName: string; newSlotAlias?: string }
+    payload: { newProductName: string; newSlotAlias?: string; timeSlot?: SupplyTimeSlot }
   ): { ok: boolean; error?: string; oldProductName?: string; recalledQty?: number; newProductName?: string } => {
     const cleanNewName = normalizeProductName(payload.newProductName || '');
     const cleanNewAlias = (payload.newSlotAlias || '').trim();
+    const timeSlot: SupplyTimeSlot = payload.timeSlot ?? 'morning';
     if (!cleanNewName) {
       return { ok: false, error: '새 제품명을 입력해주세요.' };
     }
@@ -2771,7 +2777,7 @@ export default function App() {
             unitPrice: oldUnitPrice,
             totalAmount: oldQty * oldUnitPrice,
             type: 'recall',
-            memo: '관물대 제품 교환 회수',
+            memo: `${LOCKER_RECALL_MEMOS[timeSlot]} 관물대 교환`,
             createdAt: baseTs,
           });
         }
@@ -2784,7 +2790,7 @@ export default function App() {
           unitPrice: newUnitPrice,
           totalAmount: newUnitPrice,
           type: 'supply',
-          memo: '관물대 제품 교환 투입',
+          memo: `${SUPPLY_SLOT_MEMOS[timeSlot]} 관물대 교환`,
           createdAt: baseTs + 1,
         });
 

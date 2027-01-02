@@ -1,6 +1,12 @@
 import React from 'react';
+import { SUPPLY_TIME_SLOT_LABELS, type SupplyTimeSlot } from '../utils/calculations';
 
 export type LockerZoneFilter = 'all' | 'left' | 'center' | 'right';
+
+export interface LockerTimeSlotCount {
+  dispense: number;
+  supply: number;
+}
 
 export interface LockerMinimapSlotItem {
   slotIndex: number;
@@ -8,13 +14,17 @@ export interface LockerMinimapSlotItem {
   slotAlias?: string;
   qty: number;
   isSettledToday: boolean;
+  isSettledInTimeSlot?: boolean;
 }
 
 interface LockerMinimapProps {
   slots: LockerMinimapSlotItem[];
   selectedSlotIndex: number;
-  zoneFilter: LockerZoneFilter;
-  onZoneFilterChange: (zone: LockerZoneFilter) => void;
+  zoneFilter?: LockerZoneFilter;
+  onZoneFilterChange?: (zone: LockerZoneFilter) => void;
+  timeSlot?: SupplyTimeSlot;
+  onTimeSlotChange?: (slot: SupplyTimeSlot) => void;
+  timeSlotCounts?: Record<SupplyTimeSlot, LockerTimeSlotCount>;
   onSelectSlot: (slotIndex: number) => void;
 }
 
@@ -38,6 +48,8 @@ const ZONE_TABS: Array<{ id: LockerZoneFilter; label: string }> = [
   { id: 'center', label: '중앙 1~2' },
   { id: 'right', label: '우측 31~40' },
 ];
+
+const TIME_SLOT_ORDER: SupplyTimeSlot[] = ['morning', 'afternoon', 'extra'];
 
 const MiniDualCraneIllustration: React.FC<{ expanded?: boolean }> = ({ expanded = false }) => {
   return (
@@ -203,12 +215,17 @@ const LockerSlotCell: React.FC<SlotCellProps> = ({
         >
           {item.slotIndex}
         </span>
-        {item.isSettledToday && (
+        {(item.isSettledInTimeSlot ?? item.isSettledToday) ? (
           <span
-            aria-label="당일 정산 완료"
+            aria-label="선택 시간대 완료"
             className="w-2 h-2 rounded-full bg-emerald-500 ring-1 ring-white shrink-0"
           />
-        )}
+        ) : item.isSettledToday && item.isSettledInTimeSlot === false ? (
+          <span
+            aria-label="다른 시간대 작업됨"
+            className="w-1.5 h-1.5 rounded-full bg-emerald-300/80 ring-1 ring-white shrink-0"
+          />
+        ) : null}
       </div>
 
       {/* Center: slot alias (preferred) or product name */}
@@ -258,10 +275,16 @@ const LockerSlotCell: React.FC<SlotCellProps> = ({
 export const LockerMinimap: React.FC<LockerMinimapProps> = ({
   slots,
   selectedSlotIndex,
-  zoneFilter,
+  zoneFilter = 'all',
   onZoneFilterChange,
+  timeSlot,
+  onTimeSlotChange,
+  timeSlotCounts,
   onSelectSlot,
 }) => {
+  const isTimeSlotMode = Boolean(timeSlot && onTimeSlotChange);
+  const effectiveZone: LockerZoneFilter = isTimeSlotMode ? 'all' : zoneFilter;
+
   const slotMap = new Map<number, LockerMinimapSlotItem>();
   for (const s of slots) {
     slotMap.set(s.slotIndex, s);
@@ -275,13 +298,21 @@ export const LockerMinimap: React.FC<LockerMinimapProps> = ({
       isSettledToday: false,
     };
 
-  const filledCount = Array.from({ length: 40 }, (_, i) => getItem(i + 1)).filter(
-    (s) => s.qty > 0
-  ).length;
+  const allForty = Array.from({ length: 40 }, (_, i) => getItem(i + 1));
+  const filledCount = allForty.filter((s) => s.qty > 0).length;
   const emptyCount = 40 - filledCount;
-  const settledCount = Array.from({ length: 40 }, (_, i) => getItem(i + 1)).filter(
-    (s) => s.isSettledToday
+  const settledCount = allForty.filter((s) =>
+    isTimeSlotMode ? Boolean(s.isSettledInTimeSlot) : s.isSettledToday
   ).length;
+
+  const formatTimeSlotSummary = (slotKey: SupplyTimeSlot): string => {
+    const c = timeSlotCounts?.[slotKey];
+    if (!c || (c.dispense === 0 && c.supply === 0)) return '';
+    const parts: string[] = [];
+    if (c.dispense > 0) parts.push(`배출 ${c.dispense}`);
+    if (c.supply > 0) parts.push(`보충 ${c.supply}`);
+    return parts.join(' · ');
+  };
 
   return (
     <div className="space-y-2.5">
@@ -303,47 +334,102 @@ export const LockerMinimap: React.FC<LockerMinimapProps> = ({
         </span>
         <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 font-medium whitespace-nowrap">
           <span className="w-2 h-2 rounded-full bg-emerald-500" />
-          <span>정산 완료</span>
+          <span>
+            {isTimeSlotMode && timeSlot
+              ? `${SUPPLY_TIME_SLOT_LABELS[timeSlot]} 완료`
+              : '정산 완료'}
+          </span>
           <strong className="font-mono-num text-emerald-700">{settledCount}</strong>
         </span>
       </div>
 
-      {/* Responsive Zone Filter Tabs */}
-      <div
-        className="grid grid-cols-4 gap-1 p-1 bg-pink-50/90 border border-pink-200/80 rounded-lg"
-        role="tablist"
-        aria-label="관물대 구역 필터"
-      >
-        {ZONE_TABS.map((tab) => {
-          const active = zoneFilter === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              onClick={() => onZoneFilterChange(tab.id)}
-              className={`py-1.5 px-1.5 text-[11px] sm:text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap truncate ${
-                active
-                  ? 'bg-pink-500 text-white shadow-xs'
-                  : 'text-pink-900/80 hover:bg-white/80 hover:text-pink-950'
-              }`}
-            >
-              {tab.label}
-            </button>
-          );
-        })}
-      </div>
+      {/* Time-Slot Tabs (DailyDetailView) OR Zone Filter Tabs (MachinesView) */}
+      {isTimeSlotMode && timeSlot && onTimeSlotChange ? (
+        <div
+          className="grid grid-cols-3 gap-1 p-1 bg-pink-50/90 border border-pink-200/80 rounded-xl"
+          role="tablist"
+          aria-label="관물대 작업 시간대 선택"
+        >
+          {TIME_SLOT_ORDER.map((slotKey) => {
+            const active = timeSlot === slotKey;
+            const summaryText = formatTimeSlotSummary(slotKey);
+            const activeBg =
+              slotKey === 'morning'
+                ? 'bg-pink-500 text-white shadow-xs'
+                : slotKey === 'afternoon'
+                  ? 'bg-rose-500 text-white shadow-xs'
+                  : 'bg-slate-800 text-white shadow-xs';
+            return (
+              <button
+                key={slotKey}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => onTimeSlotChange(slotKey)}
+                className={`flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 py-2 px-1.5 rounded-lg transition-colors cursor-pointer min-w-0 ${
+                  active
+                    ? activeBg
+                    : 'text-pink-900/85 hover:bg-white/80 hover:text-pink-950'
+                }`}
+              >
+                <span className="text-xs sm:text-[13px] font-bold whitespace-nowrap">
+                  {SUPPLY_TIME_SLOT_LABELS[slotKey]}
+                </span>
+                {summaryText && (
+                  <span
+                    className={`text-[10px] font-mono-num font-medium truncate max-w-full ${
+                      active ? 'text-white/90' : 'text-pink-700/80'
+                    }`}
+                  >
+                    ({summaryText})
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      ) : (
+        onZoneFilterChange && (
+          <div
+            className="grid grid-cols-4 gap-1 p-1 bg-pink-50/90 border border-pink-200/80 rounded-lg"
+            role="tablist"
+            aria-label="관물대 구역 필터"
+          >
+            {ZONE_TABS.map((tab) => {
+              const active = zoneFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => onZoneFilterChange(tab.id)}
+                  className={`py-1.5 px-1.5 text-[11px] sm:text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap truncate ${
+                    active
+                      ? 'bg-pink-500 text-white shadow-xs'
+                      : 'text-pink-900/80 hover:bg-white/80 hover:text-pink-950'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+        )
+      )}
 
       {/* Pastel-pink Cabinet Housing */}
       <div className="rounded-2xl border-2 border-pink-200/95 bg-gradient-to-b from-pink-100/95 via-rose-50/90 to-pink-100/95 p-2 sm:p-2.5 shadow-[inset_0_2px_0_rgba(255,255,255,0.9),0_4px_14px_rgba(244,114,182,0.14)]">
         {/* Cabinet header trim */}
         <div className="flex items-center justify-between px-1.5 pb-1.5 text-[10px] font-semibold text-pink-700/85">
-          <span>40칸 관물대 배치도</span>
+          <span>
+            40칸 관물대 배치도
+            {isTimeSlotMode && timeSlot ? ` · ${SUPPLY_TIME_SLOT_LABELS[timeSlot]}` : ''}
+          </span>
           <span className="font-mono-num">선택: {selectedSlotIndex}번 칸</span>
         </div>
 
-        {zoneFilter === 'all' && (
+        {effectiveZone === 'all' && (
           <div className="overflow-x-auto clean-scroll pb-0.5">
             <div className="grid grid-cols-[minmax(0,4fr)_minmax(0,2.1fr)_minmax(0,1fr)_minmax(0,1.2fr)] gap-1.5 min-w-[430px] items-stretch">
               {/* Zone 1: Left 4 cols x 7 rows (3~30) */}
@@ -414,7 +500,7 @@ export const LockerMinimap: React.FC<LockerMinimapProps> = ({
           </div>
         )}
 
-        {zoneFilter === 'left' && (
+        {effectiveZone === 'left' && (
           <div className="grid grid-rows-7 gap-1.5">
             {LEFT_ROWS.map((rowNums, rIdx) => (
               <div key={rIdx} className="grid grid-cols-4 gap-1.5">
@@ -432,7 +518,7 @@ export const LockerMinimap: React.FC<LockerMinimapProps> = ({
           </div>
         )}
 
-        {zoneFilter === 'center' && (
+        {effectiveZone === 'center' && (
           <div className="space-y-2 max-w-sm mx-auto">
             <div className="grid grid-cols-2 gap-2">
               {CENTER_TOP_SLOTS.map((slotNum) => (
@@ -449,7 +535,7 @@ export const LockerMinimap: React.FC<LockerMinimapProps> = ({
           </div>
         )}
 
-        {zoneFilter === 'right' && (
+        {effectiveZone === 'right' && (
           <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)] gap-2 items-stretch">
             <div className="grid grid-rows-7 gap-1.5">
               {RIGHT_INNER_SLOTS.map((slotNum) => (

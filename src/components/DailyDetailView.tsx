@@ -45,10 +45,14 @@ import {
   isBaselineTargetMachineType,
   lookupProductUnitPrice,
   normalizeProductName,
+  parseLockerLogTimeSlot,
   parseSupplyTimeSlot,
   resolveSlotHistoryForDate,
   sortSupplyLogsChronologically,
+  LOCKER_RECALL_MEMOS,
   SUPPLY_SLOT_MEMOS,
+  SUPPLY_TIME_SLOT_LABELS,
+  type SupplyTimeSlot,
 } from '../utils/calculations';
 import {
   parseTerminalRevenueExcel,
@@ -58,7 +62,7 @@ import { ImeTextInput } from './ImeTextInput';
 import {
   LockerMinimap,
   type LockerMinimapSlotItem,
-  type LockerZoneFilter,
+  type LockerTimeSlotCount,
 } from './LockerMinimap';
 import {
   MixedSlotItemsSection,
@@ -116,24 +120,26 @@ interface DailyDetailViewProps {
     dateStr: string,
     machineId: number,
     slotIndex: number,
-    recallQty: number
+    recallQty: number,
+    memoOverride?: string
   ) => void;
   onLockerDispenseSlot: (
     dateStr: string,
     machineId: number,
-    slotIndex: number
+    slotIndex: number,
+    timeSlot?: SupplyTimeSlot
   ) => { ok: boolean; error?: string; remaining?: number; productName?: string };
   onLockerSupplySlot: (
     dateStr: string,
     machineId: number,
     slotIndex: number,
-    payload: { productName: string; slotAlias?: string }
+    payload: { productName: string; slotAlias?: string; timeSlot?: SupplyTimeSlot }
   ) => { ok: boolean; error?: string; productName?: string };
   onLockerExchangeSlot: (
     dateStr: string,
     machineId: number,
     slotIndex: number,
-    payload: { newProductName: string; newSlotAlias?: string }
+    payload: { newProductName: string; newSlotAlias?: string; timeSlot?: SupplyTimeSlot }
   ) => {
     ok: boolean;
     error?: string;
@@ -280,7 +286,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
   const [selectedMachineId, setSelectedMachineId] = useState<number>(firstActiveMachineId);
   const [selectedSlotIndex, setSelectedSlotIndex] = useState<number>(1);
   const [panelTab, setPanelTab] = useState<'settlement' | 'initial'>('settlement');
-  const [lockerZoneFilter, setLockerZoneFilter] = useState<LockerZoneFilter>('all');
+  const [lockerTimeSlot, setLockerTimeSlot] = useState<SupplyTimeSlot>('morning');
   const [lockerNewName, setLockerNewName] = useState<string>('');
   const [lockerNewAlias, setLockerNewAlias] = useState<string>('');
   const [lockerExchangeOpen, setLockerExchangeOpen] = useState<boolean>(false);
@@ -1483,7 +1489,6 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       return;
     }
     setSelectedMachineId(m.id);
-    setLockerZoneFilter('all');
     const targetSlot =
       m.slots.length > 0 ? m.slots.find((s) => isSlotFilled(m.id, s)) ?? m.slots[0] : undefined;
     setSelectedSlotIndex(targetSlot?.slotIndex ?? 1);
@@ -2270,6 +2275,28 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     storeScopeKey,
   ]);
 
+  const lockerTimeSlotCounts = useMemo<Record<SupplyTimeSlot, LockerTimeSlotCount>>(() => {
+    const counts: Record<SupplyTimeSlot, LockerTimeSlotCount> = {
+      morning: { dispense: 0, supply: 0 },
+      afternoon: { dispense: 0, supply: 0 },
+      extra: { dispense: 0, supply: 0 },
+    };
+    if (!isLockerMachine || !selectedMachine) return counts;
+    for (const log of supplyLogs) {
+      if (log.machineId !== selectedMachine.id) continue;
+      const ts = parseLockerLogTimeSlot(log);
+      if (!ts) continue;
+      const qty = Math.max(0, Math.round(Number(log.quantity) || 0));
+      if (qty <= 0) continue;
+      if (log.type === 'dispense') {
+        counts[ts].dispense += qty;
+      } else if (!log.type || log.type === 'supply' || log.type === 'initial') {
+        counts[ts].supply += qty;
+      }
+    }
+    return counts;
+  }, [isLockerMachine, selectedMachine, supplyLogs]);
+
   const lockerSlotsMeta = useMemo<LockerMinimapSlotItem[]>(() => {
     if (!isLockerMachine || !selectedMachine) return [];
     const byIndex = new Map<number, MachineSlot>();
@@ -2277,6 +2304,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
       byIndex.set(s.slotIndex, s);
     }
     const settledSlots = new Set<number>();
+    const settledInSelectedTimeSlot = new Set<number>();
     for (const log of supplyLogs) {
       if (log.machineId !== selectedMachine.id) continue;
       if (
@@ -2287,6 +2315,9 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
         !log.type
       ) {
         settledSlots.add(log.slotIndex);
+        if (parseLockerLogTimeSlot(log) === lockerTimeSlot) {
+          settledInSelectedTimeSlot.add(log.slotIndex);
+        }
       }
     }
     return Array.from({ length: 40 }, (_, i) => {
@@ -2298,6 +2329,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
           productName: '',
           qty: 0,
           isSettledToday: settledSlots.has(slotIdx),
+          isSettledInTimeSlot: settledInSelectedTimeSlot.has(slotIdx),
         };
       }
       const dateHistory = resolveSlotHistoryForDate(
@@ -2311,12 +2343,14 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
         ? Math.max(0, getSlotUnifiedStock(selectedMachine.id, slot, cleanName))
         : 0;
       const isSettledToday = settledSlots.has(slotIdx);
+      const isSettledInTimeSlot = settledInSelectedTimeSlot.has(slotIdx);
       return {
         slotIndex: slotIdx,
         productName: displayQty > 0 ? cleanName : '',
         slotAlias: displayQty > 0 ? (dateHistory.slotAlias || '').trim() : '',
         qty: displayQty,
         isSettledToday,
+        isSettledInTimeSlot,
       };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2324,6 +2358,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     isLockerMachine,
     selectedMachine,
     supplyLogs,
+    lockerTimeSlot,
     branchSlotStockMap,
     activeBranch.dailyRecords,
     dateStr,
@@ -2415,14 +2450,31 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
     [supplyLogs]
   );
 
+  const lockerFullDayDispenseByMachine = useMemo(() => {
+    const map = new Map<number, number>();
+    for (const log of supplyLogs) {
+      if (log.type !== 'dispense') continue;
+      const qty = Math.max(0, Math.round(Number(log.quantity) || 0));
+      if (qty <= 0) continue;
+      map.set(log.machineId, (map.get(log.machineId) ?? 0) + qty);
+    }
+    return map;
+  }, [supplyLogs]);
+
   const selectedMachineDispense = selectedMachine
-    ? (activeCycleByMachine.get(selectedMachine.id)?.dispenseQty ?? 0)
+    ? selectedMachine.type === 'locker'
+      ? (lockerFullDayDispenseByMachine.get(selectedMachine.id) ?? 0)
+      : (activeCycleByMachine.get(selectedMachine.id)?.dispenseQty ?? 0)
     : 0;
   const selectedMachineSupply = selectedMachine
-    ? (activeCycleByMachine.get(selectedMachine.id)?.replenishQty ?? 0)
+    ? selectedMachine.type === 'locker'
+      ? (supplyByMachine.get(selectedMachine.id)?.replenishQty ?? 0)
+      : (activeCycleByMachine.get(selectedMachine.id)?.replenishQty ?? 0)
     : 0;
   const selectedMachineInitial = selectedMachine
-    ? (activeCycleByMachine.get(selectedMachine.id)?.initialQty ?? 0)
+    ? selectedMachine.type === 'locker'
+      ? (supplyByMachine.get(selectedMachine.id)?.initialQty ?? 0)
+      : (activeCycleByMachine.get(selectedMachine.id)?.initialQty ?? 0)
     : 0;
 
   const prevDateStr = useMemo(() => getPreviousDateStr(dateStr), [dateStr]);
@@ -2722,7 +2774,6 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                       flushAllPendingSlotSyncs();
                       setSelectedMachineId(slotInfo.machineId);
                       setSelectedSlotIndex(slotInfo.slotIndex);
-                      setLockerZoneFilter('all');
                       if (isMobileFieldUI) setMobileSheetOpen(true);
                     }}
                     title={`${slotInfo.machineName} · ${slotInfo.productName} (전일 잔여 ${slotInfo.qty}개 상속)`}
@@ -2971,15 +3022,28 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                     initialQty: 0,
                     initialAmount: 0,
                   };
-                  const sup = activeCycleByMachine.get(machine.id) ?? {
-                    replenishQty: 0,
-                    replenishAmount: 0,
-                    initialQty: 0,
-                    initialAmount: 0,
-                    dispenseQty: 0,
-                  };
+                  const sup =
+                    machine.type === 'locker'
+                      ? {
+                          replenishQty: fullSup.replenishQty,
+                          replenishAmount: fullSup.replenishAmount,
+                          initialQty: fullSup.initialQty,
+                          initialAmount: fullSup.initialAmount,
+                          dispenseQty:
+                            lockerFullDayDispenseByMachine.get(machine.id) ?? 0,
+                        }
+                      : (activeCycleByMachine.get(machine.id) ?? {
+                          replenishQty: 0,
+                          replenishAmount: 0,
+                          initialQty: 0,
+                          initialAmount: 0,
+                          dispenseQty: 0,
+                        });
                   const machineDispensedQty = sup.dispenseQty;
-                  const fullMachineDispensedQty = fullDispensedByMachine.get(machine.id) ?? 0;
+                  const fullMachineDispensedQty =
+                    machine.type === 'locker'
+                      ? (lockerFullDayDispenseByMachine.get(machine.id) ?? 0)
+                      : (fullDispensedByMachine.get(machine.id) ?? 0);
                   const profit = rev - fullSup.replenishAmount;
                   const marginPct = rev > 0 ? (profit / rev) * 100 : null;
                   const marginToneClass =
@@ -3257,15 +3321,28 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                     initialQty: 0,
                     initialAmount: 0,
                   };
-                  const sup = activeCycleByMachine.get(machine.id) ?? {
-                    replenishQty: 0,
-                    replenishAmount: 0,
-                    initialQty: 0,
-                    initialAmount: 0,
-                    dispenseQty: 0,
-                  };
+                  const sup =
+                    machine.type === 'locker'
+                      ? {
+                          replenishQty: fullSup.replenishQty,
+                          replenishAmount: fullSup.replenishAmount,
+                          initialQty: fullSup.initialQty,
+                          initialAmount: fullSup.initialAmount,
+                          dispenseQty:
+                            lockerFullDayDispenseByMachine.get(machine.id) ?? 0,
+                        }
+                      : (activeCycleByMachine.get(machine.id) ?? {
+                          replenishQty: 0,
+                          replenishAmount: 0,
+                          initialQty: 0,
+                          initialAmount: 0,
+                          dispenseQty: 0,
+                        });
                   const machineDispensedQty = sup.dispenseQty;
-                  const fullMachineDispensedQty = fullDispensedByMachine.get(machine.id) ?? 0;
+                  const fullMachineDispensedQty =
+                    machine.type === 'locker'
+                      ? (lockerFullDayDispenseByMachine.get(machine.id) ?? 0)
+                      : (fullDispensedByMachine.get(machine.id) ?? 0);
                   const profit = rev - fullSup.replenishAmount;
                   const marginPct = rev > 0 ? (profit / rev) * 100 : null;
                   const marginToneClass =
@@ -4650,6 +4727,8 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                           : 0)
                       : null;
 
+                  const activeTimeSlotLabel = SUPPLY_TIME_SLOT_LABELS[lockerTimeSlot];
+
                   const handleLockerDispenseClick = () => {
                     clearSlotTimersAndDraft(
                       selectedMachine.id,
@@ -4658,7 +4737,8 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                     const res = onLockerDispenseSlot(
                       dateStr,
                       selectedMachine.id,
-                      selectedSlot.slotIndex
+                      selectedSlot.slotIndex,
+                      lockerTimeSlot
                     );
                     if (!res.ok) {
                       showLockerFeedback(res.error || '배출 처리에 실패했습니다.');
@@ -4671,11 +4751,11 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                     setLockerNewAlias('');
                     if ((res.remaining ?? 0) <= 0) {
                       showLockerFeedback(
-                        `${selectedSlot.slotIndex}번 칸 ${res.productName ?? ''} 배출 완료 · 빈 칸으로 전환됨`
+                        `[${activeTimeSlotLabel}] ${selectedSlot.slotIndex}번 칸 ${res.productName ?? ''} 배출 완료 · 빈 칸으로 전환됨`
                       );
                     } else {
                       showLockerFeedback(
-                        `${selectedSlot.slotIndex}번 칸 ${res.productName ?? ''} 1개 배출 (잔여 ${res.remaining}개)`
+                        `[${activeTimeSlotLabel}] ${selectedSlot.slotIndex}번 칸 ${res.productName ?? ''} 1개 배출 (잔여 ${res.remaining}개)`
                       );
                     }
                   };
@@ -4692,7 +4772,8 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                       dateStr,
                       selectedMachine.id,
                       selectedSlot.slotIndex,
-                      currentQty
+                      currentQty,
+                      LOCKER_RECALL_MEMOS[lockerTimeSlot]
                     );
                     setLockerNewName('');
                     setLockerNewAlias('');
@@ -4714,6 +4795,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                       {
                         productName: cleanNewName,
                         slotAlias: lockerNewAlias.trim() || undefined,
+                        timeSlot: lockerTimeSlot,
                       }
                     );
                     if (!res.ok) {
@@ -4723,7 +4805,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                     setLockerNewName('');
                     setLockerNewAlias('');
                     showLockerFeedback(
-                      `${selectedSlot.slotIndex}번 칸 ${res.productName ?? cleanNewName} 1개 보충 완료`
+                      `[${activeTimeSlotLabel}] ${selectedSlot.slotIndex}번 칸 ${res.productName ?? cleanNewName} 1개 보충 완료`
                     );
                   };
 
@@ -4743,6 +4825,7 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                       {
                         newProductName: cleanExchangeName,
                         newSlotAlias: lockerExchangeAlias.trim() || undefined,
+                        timeSlot: lockerTimeSlot,
                       }
                     );
                     if (!res.ok) {
@@ -4753,9 +4836,62 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                     setLockerExchangeName('');
                     setLockerExchangeAlias('');
                     showLockerFeedback(
-                      `${selectedSlot.slotIndex}번 칸 교환 완료: ${res.oldProductName || '기존 제품'} ${res.recalledQty ?? 0}개 회수 → ${res.newProductName ?? cleanExchangeName} 1개 투입`
+                      `[${activeTimeSlotLabel}] ${selectedSlot.slotIndex}번 칸 교환 완료: ${res.oldProductName || '기존 제품'} ${res.recalledQty ?? 0}개 회수 → ${res.newProductName ?? cleanExchangeName} 1개 투입`
                     );
                   };
+
+                  // Per-slot daily history grouped by time slot (오전 / 오후 / 추가 / 기본)
+                  const slotTodayLogs = sortSupplyLogsChronologically(supplyLogs).filter(
+                    (l) =>
+                      l.machineId === selectedMachine.id &&
+                      l.slotIndex === selectedSlot.slotIndex
+                  );
+                  const historyByTimeSlot = new Map<
+                    'morning' | 'afternoon' | 'extra' | 'other',
+                    string[]
+                  >();
+                  for (const l of slotTodayLogs) {
+                    const groupKey: 'morning' | 'afternoon' | 'extra' | 'other' =
+                      parseLockerLogTimeSlot(l) ?? 'other';
+                    const pName = normalizeProductName(l.productName || '') || '제품';
+                    const actionLabel =
+                      l.type === 'dispense'
+                        ? `${pName} 배출`
+                        : l.type === 'recall'
+                          ? `${pName} 회수`
+                          : l.type === 'return'
+                            ? `${pName} 반납`
+                            : l.type === 'initial'
+                              ? `${pName} 초기`
+                              : `${pName} 보충`;
+                    const list = historyByTimeSlot.get(groupKey) ?? [];
+                    list.push(actionLabel);
+                    historyByTimeSlot.set(groupKey, list);
+                  }
+                  const timeSlotHistoryRows: Array<{
+                    key: 'morning' | 'afternoon' | 'extra' | 'other';
+                    label: string;
+                    text: string;
+                  }> = [];
+                  for (const key of ['morning', 'afternoon', 'extra', 'other'] as const) {
+                    const actions = historyByTimeSlot.get(key);
+                    if (!actions || actions.length === 0) continue;
+                    timeSlotHistoryRows.push({
+                      key,
+                      label:
+                        key === 'other'
+                          ? '기타'
+                          : SUPPLY_TIME_SLOT_LABELS[key],
+                      text: actions.join(' → '),
+                    });
+                  }
+
+                  const timeSlotBadgeClass =
+                    lockerTimeSlot === 'morning'
+                      ? 'bg-pink-100 text-pink-800 border-pink-200'
+                      : lockerTimeSlot === 'afternoon'
+                        ? 'bg-rose-100 text-rose-800 border-rose-200'
+                        : 'bg-slate-800 text-white border-slate-700';
 
                   const inputKeyBase = `${dateStr}-${selectedMachine.id}-${selectedSlot.slotIndex}`;
 
@@ -4764,15 +4900,21 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                       <LockerMinimap
                         slots={lockerSlotsMeta}
                         selectedSlotIndex={selectedSlot.slotIndex}
-                        zoneFilter={lockerZoneFilter}
-                        onZoneFilterChange={setLockerZoneFilter}
+                        timeSlot={lockerTimeSlot}
+                        onTimeSlotChange={setLockerTimeSlot}
+                        timeSlotCounts={lockerTimeSlotCounts}
                         onSelectSlot={handleSlotSelectChange}
                       />
 
                       {/* Simplified 3-Action Locker Card: 배출 / 교환 / 보충 */}
                       <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-                        <div className="px-3.5 py-2.5 bg-slate-50/90 border-b border-slate-200 flex items-center justify-between gap-2">
+                        <div className="px-3.5 py-2.5 bg-slate-50/90 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                           <div className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap shrink-0 ${timeSlotBadgeClass}`}
+                            >
+                              {activeTimeSlotLabel} 작업 중
+                            </span>
                             <span className="text-sm font-bold text-slate-900 whitespace-nowrap">
                               {selectedSlot.slotIndex}번 칸
                             </span>
@@ -5089,8 +5231,37 @@ export const DailyDetailView: React.FC<DailyDetailViewProps> = ({
                               className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-3 rounded-xl text-sm font-bold text-white bg-blue-600 hover:bg-blue-700 active:bg-blue-800 disabled:opacity-45 disabled:cursor-not-allowed shadow-xs transition-colors cursor-pointer"
                             >
                               <PackagePlus className="w-4 h-4" />
-                              <span>보충 (1개 투입)</span>
+                              <span>[{activeTimeSlotLabel}] 보충 (1개 투입)</span>
                             </button>
+                          </div>
+                        )}
+
+                        {timeSlotHistoryRows.length > 0 && (
+                          <div className="px-3.5 py-2 bg-slate-50/80 border-t border-slate-200/80 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-600">
+                            <span className="text-[10px] font-semibold text-slate-400 whitespace-nowrap shrink-0">
+                              오늘 이력
+                            </span>
+                            {timeSlotHistoryRows.map((row, idx) => (
+                              <React.Fragment key={row.key}>
+                                {idx > 0 && (
+                                  <span className="text-slate-300" aria-hidden="true">
+                                    |
+                                  </span>
+                                )}
+                                <span className="min-w-0">
+                                  <strong
+                                    className={
+                                      row.key === lockerTimeSlot
+                                        ? 'text-pink-700 font-bold'
+                                        : 'text-slate-700 font-semibold'
+                                    }
+                                  >
+                                    {row.label}:
+                                  </strong>{' '}
+                                  <span className="text-slate-700">{row.text}</span>
+                                </span>
+                              </React.Fragment>
+                            ))}
                           </div>
                         )}
                       </div>

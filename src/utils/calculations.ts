@@ -1005,17 +1005,13 @@ export function computeAllTimeCashflow(state: AppState) {
 export const AUDIT_LOG_MEMO_PREFIX = '현재 수량 실사';
 export const LOCKER_DISPENSE_EMPTY_MEMO = '관물대 배출';
 
-export function isAuditAdjustmentLog(log: Pick<SupplyLogItem, 'memo'>): boolean {
-  return Boolean(log.memo && log.memo.startsWith(AUDIT_LOG_MEMO_PREFIX));
-}
-
-export function isLockerDispenseEmptyLog(
-  log: Pick<SupplyLogItem, 'type' | 'memo'>
-): boolean {
-  return log.type === 'dispense' && (log.memo || '').trim() === LOCKER_DISPENSE_EMPTY_MEMO;
-}
-
 export type SupplyTimeSlot = 'morning' | 'afternoon' | 'extra';
+
+export const SUPPLY_TIME_SLOT_LABELS: Record<SupplyTimeSlot, string> = {
+  morning: '오전',
+  afternoon: '오후',
+  extra: '추가',
+};
 
 export const SUPPLY_SLOT_MEMOS: Record<SupplyTimeSlot, string> = {
   morning: '[보충-오전]',
@@ -1023,14 +1019,81 @@ export const SUPPLY_SLOT_MEMOS: Record<SupplyTimeSlot, string> = {
   extra: '[보충-추가]',
 };
 
+export const LOCKER_DISPENSE_EMPTY_MEMOS: Record<SupplyTimeSlot, string> = {
+  morning: '[배출-오전]',
+  afternoon: '[배출-오후]',
+  extra: '[배출-추가]',
+};
+
+export const LOCKER_RECALL_MEMOS: Record<SupplyTimeSlot, string> = {
+  morning: '[회수-오전]',
+  afternoon: '[회수-오후]',
+  extra: '[회수-추가]',
+};
+
+export function isAuditAdjustmentLog(log: Pick<SupplyLogItem, 'memo'>): boolean {
+  return Boolean(log.memo && log.memo.startsWith(AUDIT_LOG_MEMO_PREFIX));
+}
+
+export function isLockerDispenseEmptyLog(
+  log: Pick<SupplyLogItem, 'type' | 'memo'>
+): boolean {
+  if (log.type !== 'dispense') return false;
+  const memo = (log.memo || '').trim();
+  return (
+    memo === LOCKER_DISPENSE_EMPTY_MEMO ||
+    memo === LOCKER_DISPENSE_EMPTY_MEMOS.morning ||
+    memo === LOCKER_DISPENSE_EMPTY_MEMOS.afternoon ||
+    memo === LOCKER_DISPENSE_EMPTY_MEMOS.extra
+  );
+}
+
+export function parseLockerLogTimeSlot(
+  log: Pick<SupplyLogItem, 'memo' | 'type'>
+): SupplyTimeSlot | null {
+  const memo = (log.memo || '').trim();
+  if (!memo) return null;
+  if (
+    memo.startsWith(SUPPLY_SLOT_MEMOS.morning) ||
+    memo.startsWith(LOCKER_DISPENSE_EMPTY_MEMOS.morning) ||
+    memo.startsWith(LOCKER_RECALL_MEMOS.morning) ||
+    memo.startsWith('보충-오전')
+  ) {
+    return 'morning';
+  }
+  if (
+    memo.startsWith(SUPPLY_SLOT_MEMOS.afternoon) ||
+    memo.startsWith(LOCKER_DISPENSE_EMPTY_MEMOS.afternoon) ||
+    memo.startsWith(LOCKER_RECALL_MEMOS.afternoon) ||
+    memo.startsWith('보충-오후')
+  ) {
+    return 'afternoon';
+  }
+  if (
+    memo.startsWith(SUPPLY_SLOT_MEMOS.extra) ||
+    memo.startsWith(LOCKER_DISPENSE_EMPTY_MEMOS.extra) ||
+    memo.startsWith(LOCKER_RECALL_MEMOS.extra) ||
+    memo.startsWith('보충-추가')
+  ) {
+    return 'extra';
+  }
+  return null;
+}
+
 export function parseSupplyTimeSlot(
   log: Pick<SupplyLogItem, 'memo' | 'type'>
 ): SupplyTimeSlot | null {
   if (log.type && log.type !== 'supply') return null;
   const memo = (log.memo || '').trim();
-  if (memo === SUPPLY_SLOT_MEMOS.morning || memo.startsWith('보충-오전')) return 'morning';
-  if (memo === SUPPLY_SLOT_MEMOS.afternoon || memo.startsWith('보충-오후')) return 'afternoon';
-  if (memo === SUPPLY_SLOT_MEMOS.extra || memo.startsWith('보충-추가')) return 'extra';
+  if (memo.startsWith(SUPPLY_SLOT_MEMOS.morning) || memo.startsWith('보충-오전')) {
+    return 'morning';
+  }
+  if (memo.startsWith(SUPPLY_SLOT_MEMOS.afternoon) || memo.startsWith('보충-오후')) {
+    return 'afternoon';
+  }
+  if (memo.startsWith(SUPPLY_SLOT_MEMOS.extra) || memo.startsWith('보충-추가')) {
+    return 'extra';
+  }
   return null;
 }
 
