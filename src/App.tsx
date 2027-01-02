@@ -30,6 +30,7 @@ import {
   subscribeStoreFromFirestore,
   syncDailyLedgerDoc,
   syncMachineDoc,
+  syncMachineSlotsDoc,
   syncMachinesBatch,
   syncPurchasesBatch,
   syncStoreName,
@@ -51,6 +52,7 @@ import type {
 } from './types';
 import {
   AUDIT_LOG_MEMO_PREFIX,
+  LOCKER_DISPENSE_EMPTY_MEMO,
   SUPPLY_SLOT_MEMOS,
   computeBranchSlotStockMap,
   computeInventorySummaries,
@@ -70,6 +72,7 @@ import {
   resizeMachineSlots,
   resolvePurchaseAmounts,
   resolveSlotHistoryForDate,
+  sortSupplyLogsChronologically,
   syncSlotHistoryWithLogs,
 } from './utils/calculations';
 
@@ -709,7 +712,7 @@ export default function App() {
     }
 
     if (user) {
-      if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+      if (updatedMachine) syncMachineSlotsDoc(user.uid, updatedMachine, [item.slotIndex], storeId);
       if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
     }
 
@@ -846,7 +849,16 @@ export default function App() {
     );
 
     if (user) {
-      if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+      if (updatedMachine) {
+        const deletedSlotIdx = state?.dailyRecords?.[dateStr]?.supplyLogs?.find(
+          (l) => l.id === logId
+        )?.slotIndex;
+        if (deletedSlotIdx !== undefined) {
+          syncMachineSlotsDoc(user.uid, updatedMachine, [deletedSlotIdx], storeId);
+        } else {
+          syncMachineDoc(user.uid, updatedMachine, storeId);
+        }
+      }
       if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
     }
 
@@ -1104,7 +1116,7 @@ export default function App() {
 
     if (didChange) {
       if (user && updatedMachine) {
-        syncMachineDoc(user.uid, updatedMachine, storeId);
+        syncMachineSlotsDoc(user.uid, updatedMachine, [slotIndex], storeId);
       }
       showAutoSaved();
     }
@@ -1129,7 +1141,13 @@ export default function App() {
       const slot = machine?.slots.find((s) => s.slotIndex === payload.slotIndex);
       if (!branch || !machine || !slot) return prev;
 
-      const baseHistory = getSlotHistoryEntries(slot, payload.machineId, branch.dailyRecords);
+      const rawBaseHistory = getSlotHistoryEntries(slot, payload.machineId, branch.dailyRecords);
+      // If stored productHistory was wiped/empty while chronological logs still exist,
+      // rebuild from logs so editing one date never loses D-1 carryover entries.
+      const baseHistory =
+        rawBaseHistory.length > 0
+          ? rawBaseHistory
+          : syncSlotHistoryWithLogs(slot, payload.machineId, branch.dailyRecords);
       const dateHistory = resolveSlotHistoryForDate(
         slot,
         payload.machineId,
@@ -1142,7 +1160,9 @@ export default function App() {
         machineRevenues: {},
         supplyLogs: [],
       };
-      const logs = existingRecord.supplyLogs ?? [];
+      // Always operate on chronologically sorted logs so same-day [회수] → [초기] → [보충]
+      // indices and timestamps remain 100% deterministic.
+      const logs = sortSupplyLogsChronologically(existingRecord.supplyLogs ?? []);
       const isMatchingSlot = (l: SupplyLogItem) =>
         l.machineId === payload.machineId && l.slotIndex === payload.slotIndex;
 
@@ -1536,6 +1556,7 @@ export default function App() {
       }
 
       let lastCycleResetIdx = -1;
+      let lastCycleResetTs = 0;
       for (let i = logs.length - 1; i >= 0; i--) {
         if (
           isMatchingSlot(logs[i]) &&
@@ -1543,6 +1564,10 @@ export default function App() {
           (logs[i].type === 'recall' || logs[i].type === 'return')
         ) {
           lastCycleResetIdx = i;
+          const rTs = Number(logs[i].createdAt);
+          if (Number.isFinite(rTs) && rTs > 0) {
+            lastCycleResetTs = Math.round(rTs);
+          }
           break;
         }
       }
@@ -1905,7 +1930,16 @@ export default function App() {
 
       const logProductName =
         resolvedName || `${payload.machineId}번(${payload.slotIndex}칸) 제품`;
-      const ts = Date.now();
+      const rawTs = Date.now();
+      // Guarantee post-recall logs always carry a strictly greater timestamp than the recall
+      // so same-day [회수] → [초기] → [보충] can never invert order after sorting.
+      const ts = lastCycleResetTs > 0 ? Math.max(rawTs, lastCycleResetTs + 1) : rawTs;
+      const safeTs = (existingTs: number | undefined, offset: number): number => {
+        if (existingTs !== undefined && (lastCycleResetTs === 0 || existingTs > lastCycleResetTs)) {
+          return existingTs;
+        }
+        return ts + offset;
+      };
       const isZeroInitialCleanupTarget = (l: SupplyLogItem, idx: number) =>
         payload.initialQty !== undefined &&
         targetInitial === 0 &&
@@ -1934,7 +1968,7 @@ export default function App() {
           unitPrice: resolvedUnitPrice,
           totalAmount: targetInitial * resolvedUnitPrice,
           type: 'initial',
-          createdAt: existingInitialTs ?? ts,
+          createdAt: safeTs(existingInitialTs, 0),
         });
       }
       if (targetAuditInit > 0) {
@@ -1948,7 +1982,7 @@ export default function App() {
           totalAmount: targetAuditInit * resolvedUnitPrice,
           type: 'initial',
           memo: AUDIT_LOG_MEMO_PREFIX,
-          createdAt: existingAuditInitTs ?? ts + 1,
+          createdAt: safeTs(existingAuditInitTs, 1),
         });
       }
       if (hasSupplyBreakdown) {
@@ -1963,7 +1997,7 @@ export default function App() {
             totalAmount: targetSupplyMorning * resolvedUnitPrice,
             type: 'supply',
             memo: SUPPLY_SLOT_MEMOS.morning,
-            createdAt: existingSupplyMorningTs ?? existingSupplyTs ?? ts + 2,
+            createdAt: safeTs(existingSupplyMorningTs ?? existingSupplyTs, 2),
           });
         }
         if (targetSupplyAfternoon > 0) {
@@ -1977,7 +2011,7 @@ export default function App() {
             totalAmount: targetSupplyAfternoon * resolvedUnitPrice,
             type: 'supply',
             memo: SUPPLY_SLOT_MEMOS.afternoon,
-            createdAt: existingSupplyAfternoonTs ?? ts + 3,
+            createdAt: safeTs(existingSupplyAfternoonTs, 3),
           });
         }
         if (targetSupplyExtra > 0) {
@@ -1991,7 +2025,7 @@ export default function App() {
             totalAmount: targetSupplyExtra * resolvedUnitPrice,
             type: 'supply',
             memo: SUPPLY_SLOT_MEMOS.extra,
-            createdAt: existingSupplyExtraTs ?? ts + 4,
+            createdAt: safeTs(existingSupplyExtraTs, 4),
           });
         }
       } else if (payload.replenishQty === undefined) {
@@ -2007,7 +2041,7 @@ export default function App() {
             totalAmount: prevSupplyMorningQty * resolvedUnitPrice,
             type: 'supply',
             memo: SUPPLY_SLOT_MEMOS.morning,
-            createdAt: existingSupplyMorningTs ?? ts + 2,
+            createdAt: safeTs(existingSupplyMorningTs, 2),
           });
         }
         if (prevSupplyAfternoonQty > 0) {
@@ -2021,7 +2055,7 @@ export default function App() {
             totalAmount: prevSupplyAfternoonQty * resolvedUnitPrice,
             type: 'supply',
             memo: SUPPLY_SLOT_MEMOS.afternoon,
-            createdAt: existingSupplyAfternoonTs ?? ts + 3,
+            createdAt: safeTs(existingSupplyAfternoonTs, 3),
           });
         }
         if (prevSupplyExtraQty > 0) {
@@ -2035,7 +2069,7 @@ export default function App() {
             totalAmount: prevSupplyExtraQty * resolvedUnitPrice,
             type: 'supply',
             memo: SUPPLY_SLOT_MEMOS.extra,
-            createdAt: existingSupplyExtraTs ?? ts + 4,
+            createdAt: safeTs(existingSupplyExtraTs, 4),
           });
         }
         if (prevSupplyUnlabeledQty > 0) {
@@ -2048,7 +2082,7 @@ export default function App() {
             unitPrice: resolvedUnitPrice,
             totalAmount: prevSupplyUnlabeledQty * resolvedUnitPrice,
             type: 'supply',
-            createdAt: existingSupplyTs ?? ts + 2,
+            createdAt: safeTs(existingSupplyTs, 2),
           });
         }
       } else if (targetSupply > 0) {
@@ -2061,7 +2095,7 @@ export default function App() {
           unitPrice: resolvedUnitPrice,
           totalAmount: targetSupply * resolvedUnitPrice,
           type: 'supply',
-          createdAt: existingSupplyTs ?? ts + 2,
+          createdAt: safeTs(existingSupplyTs, 2),
         });
       }
       if (targetDispense > 0) {
@@ -2074,7 +2108,7 @@ export default function App() {
           unitPrice: resolvedUnitPrice,
           totalAmount: targetDispense * resolvedUnitPrice,
           type: 'dispense',
-          createdAt: existingDispenseTs ?? ts + 5,
+          createdAt: safeTs(existingDispenseTs, 5),
         });
       }
       if (targetAuditDispense > 0) {
@@ -2088,7 +2122,7 @@ export default function App() {
           totalAmount: targetAuditDispense * resolvedUnitPrice,
           type: 'dispense',
           memo: AUDIT_LOG_MEMO_PREFIX,
-          createdAt: existingAuditDispenseTs ?? ts + 6,
+          createdAt: safeTs(existingAuditDispenseTs, 6),
         });
       }
 
@@ -2223,7 +2257,9 @@ export default function App() {
 
     if (didMutate) {
       if (user) {
-        if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+        if (updatedMachine) {
+          syncMachineSlotsDoc(user.uid, updatedMachine, [payload.slotIndex], storeId);
+        }
         if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
         for (const extraRec of extraUpdatedLedgers) {
           syncDailyLedgerDoc(user.uid, extraRec, storeId);
@@ -2362,13 +2398,461 @@ export default function App() {
     );
 
     if (user) {
-      if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+      if (updatedMachine) syncMachineSlotsDoc(user.uid, updatedMachine, [slotIndex], storeId);
       if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
     }
 
     if (toastText) {
       showToast(toastText);
     }
+  };
+
+  const getNextSlotLogTimestamp = (logs: SupplyLogItem[]): number => {
+    let maxTs = 0;
+    for (const l of logs) {
+      if (typeof l.createdAt === 'number' && Number.isFinite(l.createdAt) && l.createdAt > maxTs) {
+        maxTs = l.createdAt;
+      }
+    }
+    return Math.max(Date.now(), maxTs + 1);
+  };
+
+  const handleLockerDispenseSlot = (
+    dateStr: string,
+    machineId: number,
+    slotIndex: number
+  ): { ok: boolean; error?: string; remaining?: number; productName?: string } => {
+    const storeId = activeStoreIdRef.current;
+    let updatedMachine: MachineConfig | null = null;
+    let updatedRecord: DailyRecord | null = null;
+    let result: { ok: boolean; error?: string; remaining?: number; productName?: string } = {
+      ok: false,
+      error: '칸 정보를 찾을 수 없습니다.',
+    };
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        const machine = branch.machines.find((m) => m.id === machineId);
+        const slot = machine?.slots.find((s) => s.slotIndex === slotIndex);
+        if (!machine || !slot) return branch;
+
+        const stockMap = computeBranchSlotStockMap(branch, dateStr);
+        const baseHistory = getSlotHistoryEntries(slot, machineId, branch.dailyRecords);
+        const dateHistory = resolveSlotHistoryForDate(
+          slot,
+          machineId,
+          branch.dailyRecords,
+          dateStr
+        );
+        const oldName = normalizeProductName(dateHistory.productName || slot.productName);
+        if (!oldName) {
+          result = { ok: false, error: '현재 칸에 배출할 제품이 없습니다.' };
+          return branch;
+        }
+        const currentQty = getSlotStockFromLogs(stockMap, machineId, slotIndex, oldName);
+        if (currentQty < 1) {
+          result = { ok: false, error: '현재 칸에 배출할 재고가 없습니다.' };
+          return branch;
+        }
+        const oldUnitPrice = Math.max(
+          0,
+          Math.round(
+            Number(dateHistory.unitPrice) ||
+              Number(slot.unitPrice) ||
+              lookupProductUnitPrice(oldName, prev) ||
+              0
+          )
+        );
+        const remainingAfter = Math.max(0, currentQty - 1);
+
+        const existingRecord = branch.dailyRecords[dateStr] ?? {
+          date: dateStr,
+          machineRevenues: {},
+          supplyLogs: [],
+        };
+        const dispenseLog: SupplyLogItem = {
+          id: `dsp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          machineId,
+          slotIndex,
+          productName: oldName,
+          quantity: 1,
+          unitPrice: oldUnitPrice,
+          totalAmount: oldUnitPrice,
+          type: 'dispense',
+          memo:
+            remainingAfter <= 0
+              ? LOCKER_DISPENSE_EMPTY_MEMO
+              : '관물대 배출 (잔여 있음)',
+          createdAt: getNextSlotLogTimestamp(existingRecord.supplyLogs),
+        };
+        updatedRecord = {
+          ...existingRecord,
+          supplyLogs: [...existingRecord.supplyLogs, dispenseLog],
+        };
+        const nextDailyRecords = {
+          ...branch.dailyRecords,
+          [dateStr]: updatedRecord,
+        };
+
+        let nextHistory: SlotProductHistoryEntry[] = baseHistory;
+        if (remainingAfter <= 0) {
+          if (dateHistory.entry) {
+            nextHistory = baseHistory.map((h) =>
+              h.id === dateHistory.entry!.id ? { ...h, endDate: dateStr } : h
+            );
+          } else {
+            nextHistory = baseHistory.map((h) =>
+              !h.endDate &&
+              normalizeProductName(h.productName).toLowerCase() === oldName.toLowerCase()
+                ? { ...h, endDate: dateStr }
+                : h
+            );
+            const hasClosedEntry = nextHistory.some(
+              (h) =>
+                h.endDate === dateStr &&
+                normalizeProductName(h.productName).toLowerCase() === oldName.toLowerCase()
+            );
+            if (!hasClosedEntry) {
+              nextHistory = [
+                ...nextHistory,
+                {
+                  id: `hist-${dateStr}-${Date.now()}`,
+                  startDate: dateStr,
+                  endDate: dateStr,
+                  productName: oldName,
+                  unitPrice: oldUnitPrice,
+                  parLevel: 1,
+                },
+              ].sort((a, b) => a.startDate.localeCompare(b.startDate));
+            }
+          }
+        }
+
+        const prevPickedHistory = slot.pickedHistory ?? {};
+        const nextDayPicked = Math.max(
+          0,
+          Math.round(Number(prevPickedHistory[dateStr]) || 0) + 1
+        );
+        const nextPickedHistory = {
+          ...prevPickedHistory,
+          [dateStr]: nextDayPicked,
+        };
+
+        const fullLogMap = computeBranchSlotStockMap({
+          ...branch,
+          dailyRecords: nextDailyRecords,
+        });
+        const nextSlotQty =
+          remainingAfter <= 0
+            ? 0
+            : getSlotStockFromLogs(fullLogMap, machineId, slotIndex, oldName);
+
+        const nextMachines = branch.machines.map((m) => {
+          if (m.id !== machineId) return m;
+          updatedMachine = {
+            ...m,
+            slots: m.slots.map((s) =>
+              s.slotIndex === slotIndex
+                ? {
+                    ...s,
+                    productName: nextSlotQty <= 0 ? '' : oldName,
+                    slotAlias: nextSlotQty <= 0 ? undefined : s.slotAlias,
+                    quantity: nextSlotQty,
+                    unitPrice: nextSlotQty <= 0 ? 0 : oldUnitPrice,
+                    salePrice: nextSlotQty <= 0 ? 0 : s.salePrice,
+                    todayPicked:
+                      s.pickedDate === dateStr || !s.pickedDate ? nextDayPicked : s.todayPicked,
+                    pickedDate: dateStr,
+                    totalPicked: Math.max(0, Math.round(Number(s.totalPicked) || 0)) + 1,
+                    pickedHistory: nextPickedHistory,
+                    productHistory: nextHistory,
+                  }
+                : s
+            ),
+          };
+          return updatedMachine;
+        });
+
+        result = { ok: true, remaining: nextSlotQty, productName: oldName };
+        return {
+          ...branch,
+          machines: nextMachines,
+          dailyRecords: nextDailyRecords,
+        };
+      })
+    );
+
+    if (user && result.ok) {
+      if (updatedMachine) syncMachineSlotsDoc(user.uid, updatedMachine, [slotIndex], storeId);
+      if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
+    }
+    return result;
+  };
+
+  const handleLockerSupplySlot = (
+    dateStr: string,
+    machineId: number,
+    slotIndex: number,
+    payload: { productName: string; slotAlias?: string }
+  ): { ok: boolean; error?: string; productName?: string } => {
+    const cleanName = normalizeProductName(payload.productName || '');
+    const cleanAlias = (payload.slotAlias || '').trim();
+    if (!cleanName) {
+      return { ok: false, error: '제품명을 입력해주세요.' };
+    }
+
+    const storeId = activeStoreIdRef.current;
+    let updatedMachine: MachineConfig | null = null;
+    let updatedRecord: DailyRecord | null = null;
+    let result: { ok: boolean; error?: string; productName?: string } = {
+      ok: false,
+      error: '칸 정보를 찾을 수 없습니다.',
+    };
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        const machine = branch.machines.find((m) => m.id === machineId);
+        const slot = machine?.slots.find((s) => s.slotIndex === slotIndex);
+        if (!machine || !slot) return branch;
+
+        const unitPrice = Math.max(
+          0,
+          Math.round(Number(lookupProductUnitPrice(cleanName, prev)) || 0)
+        );
+        const existingRecord = branch.dailyRecords[dateStr] ?? {
+          date: dateStr,
+          machineRevenues: {},
+          supplyLogs: [],
+        };
+        const supplyLog: SupplyLogItem = {
+          id: `sup-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          machineId,
+          slotIndex,
+          productName: cleanName,
+          quantity: 1,
+          unitPrice,
+          totalAmount: unitPrice,
+          type: 'supply',
+          memo: '관물대 보충',
+          createdAt: getNextSlotLogTimestamp(existingRecord.supplyLogs),
+        };
+        updatedRecord = {
+          ...existingRecord,
+          supplyLogs: [...existingRecord.supplyLogs, supplyLog],
+        };
+        const nextDailyRecords = {
+          ...branch.dailyRecords,
+          [dateStr]: updatedRecord,
+        };
+
+        const baseHistory = getSlotHistoryEntries(slot, machineId, branch.dailyRecords);
+        const closedHistory = baseHistory.map((h) =>
+          !h.endDate ? { ...h, endDate: dateStr } : h
+        );
+        const nextEntry: SlotProductHistoryEntry = {
+          id: `hist-${dateStr}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          startDate: dateStr,
+          productName: cleanName,
+          unitPrice,
+          parLevel: 1,
+          ...(cleanAlias ? { slotAlias: cleanAlias } : {}),
+        };
+        const nextHistory = [...closedHistory, nextEntry].sort((a, b) =>
+          a.startDate.localeCompare(b.startDate)
+        );
+
+        const nextMachines = branch.machines.map((m) => {
+          if (m.id !== machineId) return m;
+          updatedMachine = {
+            ...m,
+            slots: m.slots.map((s) =>
+              s.slotIndex === slotIndex
+                ? {
+                    ...s,
+                    productName: cleanName,
+                    slotAlias: cleanAlias || undefined,
+                    quantity: 1,
+                    parLevel: 1,
+                    unitPrice,
+                    productHistory: nextHistory,
+                  }
+                : s
+            ),
+          };
+          return updatedMachine;
+        });
+
+        result = { ok: true, productName: cleanName };
+        return {
+          ...branch,
+          machines: nextMachines,
+          dailyRecords: nextDailyRecords,
+        };
+      })
+    );
+
+    if (user && result.ok) {
+      if (updatedMachine) syncMachineSlotsDoc(user.uid, updatedMachine, [slotIndex], storeId);
+      if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
+    }
+    return result;
+  };
+
+  const handleLockerExchangeSlot = (
+    dateStr: string,
+    machineId: number,
+    slotIndex: number,
+    payload: { newProductName: string; newSlotAlias?: string }
+  ): { ok: boolean; error?: string; oldProductName?: string; recalledQty?: number; newProductName?: string } => {
+    const cleanNewName = normalizeProductName(payload.newProductName || '');
+    const cleanNewAlias = (payload.newSlotAlias || '').trim();
+    if (!cleanNewName) {
+      return { ok: false, error: '새 제품명을 입력해주세요.' };
+    }
+
+    const storeId = activeStoreIdRef.current;
+    let updatedMachine: MachineConfig | null = null;
+    let updatedRecord: DailyRecord | null = null;
+    let result: {
+      ok: boolean;
+      error?: string;
+      oldProductName?: string;
+      recalledQty?: number;
+      newProductName?: string;
+    } = {
+      ok: false,
+      error: '칸 정보를 찾을 수 없습니다.',
+    };
+
+    updateAppState((prev) =>
+      mutateActiveBranch(prev, (branch) => {
+        const machine = branch.machines.find((m) => m.id === machineId);
+        const slot = machine?.slots.find((s) => s.slotIndex === slotIndex);
+        if (!machine || !slot) return branch;
+
+        const stockMap = computeBranchSlotStockMap(branch, dateStr);
+        const dateHistory = resolveSlotHistoryForDate(
+          slot,
+          machineId,
+          branch.dailyRecords,
+          dateStr
+        );
+        const oldName = normalizeProductName(dateHistory.productName || slot.productName);
+        const oldQty = oldName
+          ? getSlotStockFromLogs(stockMap, machineId, slotIndex, oldName)
+          : Math.max(0, Math.round(Number(slot.quantity) || 0));
+        const oldUnitPrice = Math.max(
+          0,
+          Math.round(
+            Number(dateHistory.unitPrice) ||
+              Number(slot.unitPrice) ||
+              (oldName ? lookupProductUnitPrice(oldName, prev) || 0 : 0)
+          )
+        );
+        const newUnitPrice = Math.max(
+          0,
+          Math.round(Number(lookupProductUnitPrice(cleanNewName, prev)) || 0)
+        );
+
+        const existingRecord = branch.dailyRecords[dateStr] ?? {
+          date: dateStr,
+          machineRevenues: {},
+          supplyLogs: [],
+        };
+        const baseTs = getNextSlotLogTimestamp(existingRecord.supplyLogs);
+        const newLogs: SupplyLogItem[] = [];
+        if (oldName && oldQty > 0) {
+          newLogs.push({
+            id: `rec-${baseTs}-${Math.random().toString(36).slice(2, 6)}`,
+            machineId,
+            slotIndex,
+            productName: oldName,
+            quantity: oldQty,
+            unitPrice: oldUnitPrice,
+            totalAmount: oldQty * oldUnitPrice,
+            type: 'recall',
+            memo: '관물대 제품 교환 회수',
+            createdAt: baseTs,
+          });
+        }
+        newLogs.push({
+          id: `sup-${baseTs + 1}-${Math.random().toString(36).slice(2, 6)}`,
+          machineId,
+          slotIndex,
+          productName: cleanNewName,
+          quantity: 1,
+          unitPrice: newUnitPrice,
+          totalAmount: newUnitPrice,
+          type: 'supply',
+          memo: '관물대 제품 교환 투입',
+          createdAt: baseTs + 1,
+        });
+
+        updatedRecord = {
+          ...existingRecord,
+          supplyLogs: [...existingRecord.supplyLogs, ...newLogs],
+        };
+        const nextDailyRecords = {
+          ...branch.dailyRecords,
+          [dateStr]: updatedRecord,
+        };
+
+        const baseHistory = getSlotHistoryEntries(slot, machineId, branch.dailyRecords);
+        const closedHistory = baseHistory.map((h) =>
+          !h.endDate ? { ...h, endDate: dateStr } : h
+        );
+        const nextEntry: SlotProductHistoryEntry = {
+          id: `hist-${dateStr}-${baseTs + 1}-${Math.random().toString(36).slice(2, 5)}`,
+          startDate: dateStr,
+          productName: cleanNewName,
+          unitPrice: newUnitPrice,
+          parLevel: 1,
+          ...(cleanNewAlias ? { slotAlias: cleanNewAlias } : {}),
+        };
+        const nextHistory = [...closedHistory, nextEntry].sort((a, b) =>
+          a.startDate.localeCompare(b.startDate)
+        );
+
+        const nextMachines = branch.machines.map((m) => {
+          if (m.id !== machineId) return m;
+          updatedMachine = {
+            ...m,
+            slots: m.slots.map((s) =>
+              s.slotIndex === slotIndex
+                ? {
+                    ...s,
+                    productName: cleanNewName,
+                    slotAlias: cleanNewAlias || undefined,
+                    quantity: 1,
+                    parLevel: 1,
+                    unitPrice: newUnitPrice,
+                    productHistory: nextHistory,
+                  }
+                : s
+            ),
+          };
+          return updatedMachine;
+        });
+
+        result = {
+          ok: true,
+          oldProductName: oldName,
+          recalledQty: oldQty,
+          newProductName: cleanNewName,
+        };
+        return {
+          ...branch,
+          machines: nextMachines,
+          dailyRecords: nextDailyRecords,
+        };
+      })
+    );
+
+    if (user && result.ok) {
+      if (updatedMachine) syncMachineSlotsDoc(user.uid, updatedMachine, [slotIndex], storeId);
+      if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
+    }
+    return result;
   };
 
   const handleClearSlotProductName = (
@@ -2508,7 +2992,7 @@ export default function App() {
       );
 
       if (user) {
-        if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+        if (updatedMachine) syncMachineSlotsDoc(user.uid, updatedMachine, [slotIndex], storeId);
         if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
       }
       showToast(toastText || `${slotIndex}번 칸을 비웠습니다.`);
@@ -2642,7 +3126,7 @@ export default function App() {
     );
 
     if (user) {
-      if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+      if (updatedMachine) syncMachineSlotsDoc(user.uid, updatedMachine, [slotIndex], storeId);
       if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
     }
 
@@ -3768,7 +4252,7 @@ export default function App() {
     );
 
     if (user) {
-      if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+      if (updatedMachine) syncMachineSlotsDoc(user.uid, updatedMachine, [slotIndex], storeId);
       if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
     }
   };
@@ -3859,7 +4343,7 @@ export default function App() {
     );
 
     if (user) {
-      if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+      if (updatedMachine) syncMachineSlotsDoc(user.uid, updatedMachine, [slotIndex], storeId);
       if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
     }
   };
@@ -4024,7 +4508,7 @@ export default function App() {
     });
 
     if (user) {
-      if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+      if (updatedMachine) syncMachineSlotsDoc(user.uid, updatedMachine, [slotIndex], storeId);
       if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
     }
 
@@ -4209,7 +4693,7 @@ export default function App() {
     });
 
     if (user) {
-      if (updatedMachine) syncMachineDoc(user.uid, updatedMachine, storeId);
+      if (updatedMachine) syncMachineSlotsDoc(user.uid, updatedMachine, [slotIndex], storeId);
       if (updatedRecord) syncDailyLedgerDoc(user.uid, updatedRecord, storeId);
     }
 
@@ -4253,7 +4737,7 @@ export default function App() {
     );
 
     if (user && updatedMachine) {
-      syncMachineDoc(user.uid, updatedMachine, storeId);
+      syncMachineSlotsDoc(user.uid, updatedMachine, [slotIndex], storeId);
     }
     showToast(`${machineId}번 ${slotIndex}번 칸의 제품명과 수량을 초기화했습니다.`);
   };
@@ -4451,6 +4935,9 @@ export default function App() {
             onUpdateSlotParLevel={handleUpdateSlotParLevel}
             onSyncSlotDailyEntry={handleSyncSlotDailyEntry}
             onRecallSlotToWarehouse={handleRecallSlotToWarehouse}
+            onLockerDispenseSlot={handleLockerDispenseSlot}
+            onLockerSupplySlot={handleLockerSupplySlot}
+            onLockerExchangeSlot={handleLockerExchangeSlot}
             onClearSlotProductName={handleClearSlotProductName}
             onRemoveMixedProduct={handleRemoveMixedProduct}
             onDeleteSupplyLog={handleDeleteSupplyLog}

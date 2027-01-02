@@ -6,6 +6,7 @@ import {
   getDocs,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -631,6 +632,81 @@ export async function syncMachineDoc(
     );
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+/**
+ * Slot-isolated transactional save: reads the latest remote machine document and
+ * merges ONLY the explicitly changed slotIndex entries so untouched sibling slots
+ * (e.g., slots 2~4 when editing slot 1) can never be overwritten with stale/blank values.
+ */
+export async function syncMachineSlotsDoc(
+  uid: string,
+  machine: MachineConfig,
+  changedSlotIndices: number[],
+  localStoreId = 'primary'
+) {
+  const cleanIndices = Array.from(
+    new Set(changedSlotIndices.map((idx) => Math.round(Number(idx))).filter((idx) => idx >= 1 && idx <= 40))
+  );
+  if (cleanIndices.length === 0) return;
+  const targetSet = new Set(cleanIndices);
+  const fsStoreId = toFirestoreStoreId(uid, localStoreId);
+  const path = `stores/${fsStoreId}/machines/${machine.id}`;
+  const docRef = doc(db, 'stores', fsStoreId, 'machines', String(machine.id));
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(docRef);
+      const localPayload = sanitizeMachinePayload(uid, machine);
+      if (!snap.exists()) {
+        tx.set(docRef, localPayload);
+        return;
+      }
+
+      const remoteData = snap.data();
+      const remoteSlots = Array.isArray(remoteData.slots) ? remoteData.slots : [];
+      const mergedByIndex = new Map<number, ReturnType<typeof sanitizeSlot>>();
+
+      // 1. Preserve every remote slot verbatim first
+      for (const rs of remoteSlots) {
+        if (!rs || typeof rs !== 'object') continue;
+        const idx = Math.round(Number((rs as { slotIndex?: unknown }).slotIndex) || 0);
+        if (idx >= 1 && idx <= 40) {
+          mergedByIndex.set(idx, sanitizeSlot(rs as MachineConfig['slots'][number]));
+        }
+      }
+
+      // 2. Patch ONLY explicitly modified slot indices from local payload
+      for (const ls of localPayload.slots) {
+        if (targetSet.has(ls.slotIndex)) {
+          mergedByIndex.set(ls.slotIndex, ls);
+        } else if (!mergedByIndex.has(ls.slotIndex)) {
+          // Only seed a missing sibling slot if local has meaningful data
+          if (
+            ls.productName.trim() !== '' ||
+            ls.quantity > 0 ||
+            (Array.isArray(ls.productHistory) && ls.productHistory.length > 0)
+          ) {
+            mergedByIndex.set(ls.slotIndex, ls);
+          }
+        }
+      }
+
+      const nextSlots = Array.from(mergedByIndex.values())
+        .sort((a, b) => a.slotIndex - b.slotIndex)
+        .slice(0, 40);
+
+      tx.update(docRef, {
+        name: localPayload.name,
+        active: localPayload.active,
+        type: localPayload.type,
+        slots: nextSlots,
+        updatedAt: serverTimestamp(),
+      });
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
